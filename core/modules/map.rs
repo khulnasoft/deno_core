@@ -1,64 +1,49 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
+use super::module_map_data::ModuleMapSnapshotData;
 use super::IntoModuleCodeString;
 use super::IntoModuleName;
-use super::ModuleConcreteError;
-use super::loaders::ModuleLoadOptions;
-use super::module_map_data::ModuleMapSnapshotData;
-use super::recursive_load::SideModuleKind;
-use crate::FastStaticString;
-use crate::JsRuntime;
-use crate::ModuleCodeBytes;
-use crate::ModuleLoadResponse;
-use crate::ModuleSource;
-use crate::ModuleSourceCode;
-use crate::ModuleSpecifier;
 use crate::ascii_str;
-use crate::error::CoreErrorKind;
-use crate::error::JsError;
-use crate::error::exception_to_err;
 use crate::error::exception_to_err_result;
+use crate::error::generic_error;
+use crate::error::throw_type_error;
+use crate::error::to_v8_type_error;
+use crate::error::AnyError;
+use crate::error::JsError;
+use crate::modules::get_requested_module_type_from_attributes;
+use crate::modules::parse_import_attributes;
+use crate::modules::recursive_load::RecursiveModuleLoad;
 use crate::modules::ImportAttributesKind;
 use crate::modules::ModuleCodeString;
 use crate::modules::ModuleError;
 use crate::modules::ModuleId;
-use crate::modules::ModuleImportPhase;
 use crate::modules::ModuleLoadId;
 use crate::modules::ModuleLoader;
 use crate::modules::ModuleName;
-use crate::modules::ModuleReference;
 use crate::modules::ModuleRequest;
 use crate::modules::ModuleType;
 use crate::modules::ResolutionKind;
-use crate::modules::get_requested_module_type_from_attributes;
-use crate::modules::module_map_data::ModuleSourceKey;
-use crate::modules::parse_import_attributes;
-use crate::modules::recursive_load::RecursiveModuleLoad;
+use crate::runtime::exception_state::ExceptionState;
 use crate::runtime::JsRealm;
 use crate::runtime::SnapshotLoadDataStore;
 use crate::runtime::SnapshotStoreDataStore;
-use crate::runtime::exception_state::ExceptionState;
-use crate::source_map::SourceMapper;
-use capacity_builder::StringBuilder;
-use deno_error::JsErrorBox;
-use futures::StreamExt;
-use futures::future::Either;
+use crate::FastStaticString;
+use crate::JsRuntime;
+use crate::ModuleLoadResponse;
+use crate::ModuleSource;
+use crate::ModuleSpecifier;
+use anyhow::bail;
+use anyhow::Context as _;
+use anyhow::Error;
 use futures::future::FutureExt;
 use futures::stream::FuturesUnordered;
 use futures::stream::StreamFuture;
+use futures::task::noop_waker_ref;
 use futures::task::AtomicWaker;
-use indexmap::IndexMap;
-use sourcemap::DecodedMap;
-use std::future::Future;
+use futures::Future;
+use futures::StreamExt;
 use v8::Function;
 use v8::PromiseState;
-use wasm_dep_analyzer::WasmDeps;
 
-use super::CustomModuleEvaluationKind;
-use super::LazyEsmModuleLoader;
-use super::RequestedModuleType;
-use super::module_map_data::ModuleMapData;
-use deno_core::error::CoreError;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -70,22 +55,27 @@ use std::task::Context;
 use std::task::Poll;
 use tokio::sync::oneshot;
 
-const DATA_PREFIX: &str = "data:";
+use super::module_map_data::ModuleMapData;
+use super::CustomModuleEvaluationKind;
+use super::LazyEsmModuleLoader;
+use super::RequestedModuleType;
 
 type PrepareLoadFuture =
-  dyn Future<Output = (ModuleLoadId, Result<RecursiveModuleLoad, CoreError>)>;
+  dyn Future<Output = (ModuleLoadId, Result<RecursiveModuleLoad, Error>)>;
 
 type CodeCacheReadyFuture = dyn Future<Output = ()>;
 
+use super::ImportMetaResolveCallback;
+
 struct ModEvaluate {
   module_map: Rc<ModuleMap>,
-  sender: Option<oneshot::Sender<Result<(), Box<JsError>>>>,
+  sender: Option<oneshot::Sender<Result<(), Error>>>,
   module: Option<v8::Global<v8::Module>>,
   notify: Vec<v8::Global<v8::Function>>,
 }
 
 impl ModEvaluate {
-  fn notify(&mut self, scope: &mut v8::PinScope) {
+  fn notify(&mut self, scope: &mut v8::HandleScope) {
     if !self.notify.is_empty() {
       let module = v8::Local::new(scope, self.module.take().unwrap());
       let ns = module.get_module_namespace();
@@ -125,22 +115,17 @@ struct DynImportModEvaluate {
   module: v8::Global<v8::Module>,
 }
 
-#[derive(Debug, Clone)]
-struct DynImportState {
-  resolver: v8::Global<v8::PromiseResolver>,
-  cped: v8::Global<v8::Value>,
-  phase: ModuleImportPhase,
-}
-
 /// A collection of JS modules.
 pub(crate) struct ModuleMap {
   // Handling of futures for loading module sources
   // TODO(mmastrac): we should not be swapping this loader out
   pub(crate) loader: RefCell<Rc<dyn ModuleLoader>>,
+  pub(crate) import_meta_resolve_cb: ImportMetaResolveCallback,
 
-  pub(crate) source_mapper: Rc<RefCell<SourceMapper>>,
+  mod_evaluate_ptr: Cell<Option<*mut ModEvaluate>>,
   exception_state: Rc<ExceptionState>,
-  dynamic_import_map: RefCell<HashMap<ModuleLoadId, DynImportState>>,
+  dynamic_import_map:
+    RefCell<HashMap<ModuleLoadId, v8::Global<v8::PromiseResolver>>>,
   preparing_dynamic_imports:
     RefCell<FuturesUnordered<Pin<Box<PrepareLoadFuture>>>>,
   preparing_dynamic_imports_pending: Cell<bool>,
@@ -149,8 +134,6 @@ pub(crate) struct ModuleMap {
   pending_dynamic_imports_pending: Cell<bool>,
   pending_dyn_mod_evaluations: RefCell<Vec<DynImportModEvaluate>>,
   pending_dyn_mod_evaluations_pending: Cell<bool>,
-  pending_tla_waiters:
-    RefCell<HashMap<ModuleId, Vec<v8::Global<v8::PromiseResolver>>>>,
   pending_mod_evaluation: Cell<bool>,
   code_cache_ready_futs:
     RefCell<FuturesUnordered<Pin<Box<CodeCacheReadyFuture>>>>,
@@ -171,8 +154,10 @@ impl ModuleMap {
     self.dynamic_import_map.borrow_mut().clear();
     self.preparing_dynamic_imports.borrow_mut().clear();
     self.pending_dynamic_imports.borrow_mut().clear();
-    self.pending_tla_waiters.borrow_mut().clear();
     self.code_cache_ready_futs.borrow_mut().clear();
+    if let Some(ptr) = self.mod_evaluate_ptr.take() {
+      unsafe { drop(Box::from_raw(ptr)) }
+    }
     std::mem::take(&mut *self.data.borrow_mut());
   }
 
@@ -187,8 +172,8 @@ impl ModuleMap {
   #[cfg(debug_assertions)]
   pub(crate) fn check_all_modules_evaluated(
     &self,
-    scope: &mut v8::PinScope,
-  ) -> Result<(), CoreError> {
+    scope: &mut v8::HandleScope,
+  ) -> Result<(), Error> {
     let mut not_evaluated = vec![];
     let data = self.data.borrow();
 
@@ -197,11 +182,7 @@ impl ModuleMap {
       match module.get_status() {
         v8::ModuleStatus::Errored => {
           return Err(
-            CoreErrorKind::Js(JsError::from_v8_exception(
-              scope,
-              module.get_exception(),
-            ))
-            .into_box(),
+            JsError::from_v8_exception(scope, module.get_exception()).into(),
           );
         }
         v8::ModuleStatus::Evaluated => {}
@@ -212,7 +193,11 @@ impl ModuleMap {
     }
 
     if !not_evaluated.is_empty() {
-      return Err(CoreErrorKind::NonEvaluatedModules(not_evaluated).into_box());
+      let mut msg = String::new();
+      for m in not_evaluated {
+        msg.push_str(&format!("  - {}\n", m));
+      }
+      bail!("Following modules were not evaluated; make sure they are imported from other code:\n {}", msg);
     }
 
     Ok(())
@@ -220,15 +205,16 @@ impl ModuleMap {
 
   pub(crate) fn new(
     loader: Rc<dyn ModuleLoader>,
-    source_mapper: Rc<RefCell<SourceMapper>>,
     exception_state: Rc<ExceptionState>,
+    import_meta_resolve_cb: ImportMetaResolveCallback,
     will_snapshot: bool,
   ) -> Self {
     Self {
       will_snapshot,
       loader: loader.into(),
-      source_mapper,
       exception_state,
+      import_meta_resolve_cb,
+      mod_evaluate_ptr: Default::default(),
       dyn_module_evaluate_idle_counter: Default::default(),
       dynamic_import_map: Default::default(),
       preparing_dynamic_imports: Default::default(),
@@ -237,7 +223,6 @@ impl ModuleMap {
       pending_dynamic_imports_pending: Default::default(),
       pending_dyn_mod_evaluations: Default::default(),
       pending_dyn_mod_evaluations_pending: Default::default(),
-      pending_tla_waiters: Default::default(),
       pending_mod_evaluation: Default::default(),
       code_cache_ready_futs: Default::default(),
       pending_code_cache_ready: Default::default(),
@@ -248,7 +233,7 @@ impl ModuleMap {
 
   pub(crate) fn update_with_snapshotted_data(
     &self,
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     data_store: &mut SnapshotLoadDataStore,
     data: ModuleMapSnapshotData,
   ) {
@@ -329,7 +314,7 @@ impl ModuleMap {
 
   pub(crate) fn new_module(
     &self,
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     main: bool,
     dynamic: bool,
     module_source: ModuleSource,
@@ -369,6 +354,7 @@ impl ModuleMap {
     if let Some(module_id) = maybe_module_id {
       return Ok(module_id);
     }
+
     let module_id = match module_type {
       ModuleType::JavaScript => {
         let code = ModuleSource::get_string_source(code);
@@ -404,25 +390,13 @@ impl ModuleMap {
         )?
       }
       ModuleType::Wasm => {
-        self.new_wasm_module(scope, module_url_found, code, dynamic)?
+        return Err(ModuleError::Other(generic_error(
+          "Importing Wasm modules is currently not supported.",
+        )));
       }
-      ModuleType::Json => self.new_json_module(
-        scope,
-        module_url_found,
-        ModuleSource::get_string_source(code),
-      )?,
-      ModuleType::Text => self.new_text_module(
-        scope,
-        module_url_found,
-        ModuleSource::get_string_source(code),
-      )?,
-      ModuleType::Bytes => {
-        let ModuleSourceCode::Bytes(code) = code else {
-          return Err(ModuleError::Concrete(
-            ModuleConcreteError::BytesNotBytes,
-          ));
-        };
-        self.new_bytes_module(scope, module_url_found, code)?
+      ModuleType::Json => {
+        let code = ModuleSource::get_string_source(code);
+        self.new_json_module(scope, module_url_found, code)?
       }
       ModuleType::Other(module_type) => {
         let state = JsRuntime::state_from(scope);
@@ -430,9 +404,10 @@ impl ModuleMap {
           state.custom_module_evaluation_cb.as_ref();
 
         let Some(custom_evaluation_cb) = custom_module_evaluation_cb else {
-          return Err(ModuleError::Concrete(
-            ModuleConcreteError::UnsupportedKind(module_type.to_string()),
-          ));
+          return Err(ModuleError::Other(generic_error(format!(
+            "Importing '{}' modules is not supported",
+            module_type
+          ))));
         };
 
         // TODO(bartlomieju): creating a global just to create a local from it
@@ -445,7 +420,7 @@ impl ModuleMap {
           &module_url_found,
           code,
         )
-        .map_err(|e| ModuleError::Core(e.into()))?;
+        .map_err(ModuleError::Other)?;
 
         match module_evaluation_kind {
           // Simple case, we just got a single value so we create a regular
@@ -458,7 +433,7 @@ impl ModuleMap {
               module_url_found,
               ModuleType::Other(module_type.clone()),
               exports,
-            )
+            )?
           }
 
           // Complex case - besides a synthetic module, we will create a new
@@ -476,7 +451,7 @@ impl ModuleMap {
               url1,
               synthetic_module_type,
               exports,
-            );
+            )?;
 
             let (code_cache_info, url2) = if let Some(code_cache) = code_cache {
               let (url1, url2) = url2.into_cheap_copy();
@@ -515,19 +490,19 @@ impl ModuleMap {
   /// Creates a "synthetic module", that contains only a single, "default" export.
   ///
   /// The module gets instantiated and its ID is returned.
-  pub fn new_synthetic_module<'s, 'i>(
+  pub fn new_synthetic_module(
     &self,
-    scope: &mut v8::PinScope<'s, 'i>,
+    scope: &mut v8::HandleScope,
     name: impl IntoModuleName,
     module_type: ModuleType,
-    exports: Vec<(FastStaticString, v8::Local<'s, v8::Value>)>,
-  ) -> ModuleId {
+    exports: Vec<(FastStaticString, v8::Local<v8::Value>)>,
+  ) -> Result<ModuleId, ModuleError> {
     let name = name.into_module_name();
-    let name_str = name.v8_string(scope).unwrap();
+    let name_str = name.v8_string(scope);
 
     let export_names = exports
       .iter()
-      .map(|(name, _)| name.v8_string(scope).unwrap())
+      .map(|(name, _)| name.v8_string(scope))
       .collect::<Vec<_>>();
     let module = v8::Module::create_synthetic_module(
       scope,
@@ -565,26 +540,27 @@ impl ModuleMap {
     // Synthetic modules have no imports so their instantation must never fail.
     self.instantiate_module(scope, id).unwrap();
 
-    id
+    Ok(id)
   }
 
   // TODO(bartlomieju): remove this method or rename it to `new_js_module`.
   /// Create and compile an ES module.
   pub(crate) fn new_es_module(
     &self,
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     main: bool,
-    name: ModuleName,
-    source: ModuleCodeString,
+    name: impl IntoModuleName,
+    source: impl IntoModuleCodeString,
     is_dynamic_import: bool,
     code_cache_info: Option<CodeCacheInfo>,
   ) -> Result<ModuleId, ModuleError> {
+    let name = name.into_module_name();
     self.new_module_from_js_source(
       scope,
       main,
       ModuleType::JavaScript,
-      name,
-      source,
+      name.into_module_name(),
+      source.into_module_code(),
       is_dynamic_import,
       code_cache_info,
     )
@@ -596,7 +572,7 @@ impl ModuleMap {
   /// Passed type doesn't have to be [`ModuleType::JavaScript`]! This method
   /// can be used to create "shim" modules, that execute some JS and act as a
   /// proxy to the actual underlying module (eg. you might create a "shim" for
-  /// Wasm module).
+  /// WASM module).
   ///
   /// Imports in the executed code are parsed (along their import attributes)
   /// and attached to associated [`ModuleInfo`].
@@ -605,7 +581,7 @@ impl ModuleMap {
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn new_module_from_js_source(
     &self,
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     main: bool,
     module_type: ModuleType,
     name: ModuleName,
@@ -617,24 +593,20 @@ impl ModuleMap {
       let data = self.data.borrow();
       if let Some(main_module) = data.main_module_id {
         let main_name = self.data.borrow().get_name_by_id(main_module).unwrap();
-        return Err(ModuleError::Concrete(
-          ModuleConcreteError::MainModuleAlreadyExists {
-            main_module: main_name.to_string(),
-            new_module: name.to_string(),
-          },
-        ));
+        return Err(ModuleError::Other(generic_error(
+          format!("Trying to create \"main\" module ({:?}), when one already exists ({:?})",
+          name,
+          main_name,
+        ))));
       }
     }
 
-    let name_str = name.v8_string(scope).unwrap();
-    let source_str = source.v8_string(scope).unwrap();
-    let host_defined_options = self
-      .loader
-      .borrow()
-      .get_host_defined_options(scope, name.as_str());
-    let origin = script_origin(scope, name_str, true, host_defined_options);
+    let name_str = name.v8_string(scope);
+    let source_str = source.v8_string(scope);
 
-    v8::tc_scope!(let tc_scope, scope);
+    let origin = module_origin(scope, name_str);
+
+    let tc_scope = &mut v8::TryCatch::new(scope);
 
     let (maybe_module, try_store_code_cache) = code_cache_info
       .as_ref()
@@ -660,12 +632,9 @@ impl ModuleMap {
         })
       })
       .unwrap_or_else(|| {
-        let mut source =
+        let source =
           v8::script_compiler::Source::new(source_str, Some(&origin));
-        (
-          v8::script_compiler::compile_module(tc_scope, &mut source),
-          true,
-        )
+        (v8::script_compiler::compile_module(tc_scope, source), true)
       });
 
     if tc_scope.has_caught() {
@@ -680,63 +649,20 @@ impl ModuleMap {
 
     // V8 does not support creating code caches while also snapshotting,
     // and it's not needed anyway, as the snapshot already contains it.
-    if try_store_code_cache
-      && !self.will_snapshot
-      && let Some(code_cache_info) = code_cache_info.take()
-    {
-      let unbound_module_script = module.get_unbound_module_script(tc_scope);
-      let code_cache =
-        unbound_module_script.create_code_cache().ok_or_else(|| {
-          ModuleError::Concrete(
-            ModuleConcreteError::UnboundModuleScriptCodeCache,
-          )
-        })?;
-      let fut =
-        async move { (code_cache_info.ready_callback)(&code_cache).await }
-          .boxed_local();
-      self.code_cache_ready_futs.borrow_mut().push(fut);
-      self.pending_code_cache_ready.set(true);
-    }
-
-    // Extract native source map URL from V8
-    let unbound_module_script = module.get_unbound_module_script(tc_scope);
-    let source_mapping_url_value =
-      unbound_module_script.get_source_mapping_url(tc_scope);
-    if !source_mapping_url_value.is_undefined()
-      && !source_mapping_url_value.is_null()
-    {
-      let source_mapping_url =
-        source_mapping_url_value.to_rust_string_lossy(tc_scope);
-
-      let module_name = name
-        .try_clone()
-        .unwrap_or_else(|| ModuleName::from(name.as_str().to_string()));
-
-      if source_mapping_url.starts_with(DATA_PREFIX) {
-        if let Ok(DecodedMap::Regular(sm)) =
-          sourcemap::decode_data_url(&source_mapping_url)
-        {
-          self
-            .source_mapper
-            .borrow_mut()
-            .add_source_map(module_name, sm);
-        }
-      } else {
-        // Resolve external source map URL relative to the module URL
-        let resolved_url =
-          if let Ok(module_url) = ModuleSpecifier::parse(name.as_str()) {
-            module_url
-              .join(&source_mapping_url)
-              .unwrap_or(module_url)
-              .to_string()
-          } else {
-            source_mapping_url
-          };
-
-        self
-          .source_mapper
-          .borrow_mut()
-          .add_source_map_url(module_name, resolved_url);
+    if try_store_code_cache && !self.will_snapshot {
+      if let Some(code_cache_info) = code_cache_info.take() {
+        let unbound_module_script = module.get_unbound_module_script(tc_scope);
+        let code_cache =
+          unbound_module_script.create_code_cache().ok_or_else(|| {
+            ModuleError::Other(generic_error(
+              "Unable to get code cache from unbound module script",
+            ))
+          })?;
+        let fut =
+          async move { (code_cache_info.ready_callback)(&code_cache).await }
+            .boxed_local();
+        self.code_cache_ready_futs.borrow_mut().push(fut);
+        self.pending_code_cache_ready.set(true);
       }
     }
 
@@ -788,30 +714,13 @@ impl ModuleMap {
         },
       ) {
         Ok(s) => s,
-        Err(e) => return Err(ModuleError::Core(e)),
+        Err(e) => return Err(ModuleError::Other(e)),
       };
       let requested_module_type =
         get_requested_module_type_from_attributes(&attributes);
-      let referrer_source_offset = if let ModuleType::Wasm = module_type {
-        // Wasm sources will have been rendered to synthetic JS modules, so any
-        // `ModuleRequest::referrer:source_offset`s we get from v8 are not
-        // applicable to user code. Disregard it.
-        None
-      } else {
-        Some(module_request.get_source_offset())
-      };
       let request = ModuleRequest {
-        reference: ModuleReference {
-          specifier: module_specifier,
-          requested_module_type,
-        },
-        specifier_key: Some(import_specifier),
-        referrer_source_offset,
-        phase: match module_request.get_phase() {
-          v8::ModuleImportPhase::kEvaluation => ModuleImportPhase::Evaluation,
-          v8::ModuleImportPhase::kSource => ModuleImportPhase::Source,
-          v8::ModuleImportPhase::kDefer => ModuleImportPhase::Defer,
-        },
+        specifier: module_specifier,
+        requested_module_type,
       };
       requests.push(request);
     }
@@ -828,83 +737,9 @@ impl ModuleMap {
     Ok(id)
   }
 
-  pub(crate) fn new_wasm_module_source(
-    &self,
-    scope: &mut v8::PinScope,
-    module_reference: &ModuleReference,
-    mut loaded_source: ModuleSource,
-  ) -> Result<ModuleSource, ModuleError> {
-    if let Some(module_url_found) = loaded_source.cheap_copy_module_url_found()
-    {
-      self.data.borrow_mut().alias(
-        loaded_source.cheap_copy_module_url_specified(),
-        &loaded_source.module_type.clone().into(),
-        module_url_found,
-      );
-    }
-    let reference_key = ModuleSourceKey::from_reference(module_reference);
-    if self.data.borrow().sources.contains_key(&reference_key) {
-      return Ok(loaded_source);
-    }
-    let loaded_key = ModuleSourceKey::from_loaded_source(&mut loaded_source);
-    if let Some(source) = self.data.borrow().sources.get(&loaded_key).cloned() {
-      self.data.borrow_mut().sources.insert(reference_key, source);
-      return Ok(loaded_source);
-    }
-
-    let ModuleSourceCode::Bytes(code) = &loaded_source.code else {
-      return Err(ModuleError::Concrete(ModuleConcreteError::WasmNotBytes));
-    };
-    let Some(wasm_module) =
-      v8::WasmModuleObject::compile(scope, code.as_bytes())
-    else {
-      return Err(
-        ModuleConcreteError::WasmCompile(loaded_key.name.to_string()).into(),
-      );
-    };
-    let wasm_module_object: v8::Local<v8::Object> = wasm_module.into();
-    let wasm_module_object_global = v8::Global::new(scope, wasm_module_object);
-
-    let source = Rc::new(wasm_module_object_global);
-    {
-      let mut data = self.data.borrow_mut();
-      data.sources.insert(reference_key, source.clone());
-      data.sources.insert(loaded_key, source);
-    }
-    Ok(loaded_source)
-  }
-
-  pub(crate) fn new_wasm_module(
-    &self,
-    scope: &mut v8::PinScope,
-    name: ModuleName,
-    source: ModuleSourceCode,
-    is_dynamic_import: bool,
-  ) -> Result<ModuleId, ModuleError> {
-    let bytes = source.as_bytes();
-    let wasm_module_analysis = WasmDeps::parse(
-      bytes,
-      wasm_dep_analyzer::ParseOptions { skip_types: true },
-    )
-    .map_err(ModuleConcreteError::WasmParse)?;
-
-    let js_wasm_module_source =
-      render_js_wasm_module(name.as_str(), wasm_module_analysis);
-
-    self.new_module_from_js_source(
-      scope,
-      false,
-      ModuleType::Wasm,
-      name,
-      js_wasm_module_source.into(),
-      is_dynamic_import,
-      None,
-    )
-  }
-
   pub(crate) fn new_json_module(
     &self,
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     name: impl IntoModuleName,
     code: impl IntoModuleCodeString,
   ) -> Result<ModuleId, ModuleError> {
@@ -916,7 +751,7 @@ impl ModuleMap {
       v8::NewStringType::Normal,
     )
     .unwrap();
-    v8::tc_scope!(let tc_scope, scope);
+    let tc_scope = &mut v8::TryCatch::new(scope);
 
     let parsed_json = match v8::json::parse(tc_scope, source_str) {
       Some(parsed_json) => parsed_json,
@@ -928,68 +763,15 @@ impl ModuleMap {
       }
     };
     let exports = vec![(ascii_str!("default"), parsed_json)];
-    Ok(self.new_synthetic_module(tc_scope, name, ModuleType::Json, exports))
+    self.new_synthetic_module(tc_scope, name, ModuleType::Json, exports)
   }
 
-  #[allow(clippy::unnecessary_wraps)]
-  pub(crate) fn new_text_module(
+  pub(crate) fn instantiate_module(
     &self,
-    scope: &mut v8::PinScope,
-    name: impl IntoModuleName,
-    code: impl IntoModuleCodeString,
-  ) -> Result<ModuleId, ModuleError> {
-    let name = name.into_module_name();
-    let code = code.into_module_code();
-    // TODO(bartlomieju): would be much better if the string was ensured to not contain
-    // BOM, then we could use a more efficient string type with `FastString::v8_string`.
-    let source_str = v8::String::new_from_utf8(
-      scope,
-      strip_bom(code.as_bytes()),
-      v8::NewStringType::Normal,
-    )
-    .unwrap();
-    let source_str_local = v8::Local::new(scope, source_str);
-    let source_value_local = v8::Local::<v8::Value>::from(source_str_local);
-    let exports = vec![(ascii_str!("default"), source_value_local)];
-    Ok(self.new_synthetic_module(scope, name, ModuleType::Text, exports))
-  }
-
-  #[allow(clippy::unnecessary_wraps)]
-  pub(crate) fn new_bytes_module(
-    &self,
-    scope: &mut v8::PinScope,
-    name: impl IntoModuleName,
-    code: ModuleCodeBytes,
-  ) -> Result<ModuleId, ModuleError> {
-    let name = name.into_module_name();
-    let (buf_len, backing_store) = match code {
-      ModuleCodeBytes::Static(bytes) => (
-        bytes.len(),
-        v8::ArrayBuffer::new_backing_store_from_vec(bytes.to_vec()),
-      ),
-      ModuleCodeBytes::Boxed(bytes) => (
-        bytes.len(),
-        v8::ArrayBuffer::new_backing_store_from_boxed_slice(bytes),
-      ),
-      ModuleCodeBytes::Arc(bytes) => (
-        bytes.len(),
-        v8::ArrayBuffer::new_backing_store_from_vec(bytes.to_vec()),
-      ),
-    };
-    let backing_store_shared = backing_store.make_shared();
-    let ab = v8::ArrayBuffer::with_backing_store(scope, &backing_store_shared);
-    let uint8_array = v8::Uint8Array::new(scope, ab, 0, buf_len).unwrap();
-    let value: v8::Local<v8::Value> = uint8_array.into();
-    let exports = vec![(ascii_str!("default"), value)];
-    Ok(self.new_synthetic_module(scope, name, ModuleType::Bytes, exports))
-  }
-
-  pub(crate) fn instantiate_module<'s, 'i>(
-    &self,
-    scope: &mut v8::PinScope<'s, 'i>,
+    scope: &mut v8::HandleScope,
     id: ModuleId,
   ) -> Result<(), v8::Global<v8::Value>> {
-    v8::tc_scope!(let tc_scope, scope);
+    let tc_scope = &mut v8::TryCatch::new(scope);
 
     let module = self
       .get_handle(id)
@@ -1000,19 +782,9 @@ impl ModuleMap {
       return Err(v8::Global::new(tc_scope, module.get_exception()));
     }
 
-    // FIXME: instantiate_module is called more than it should be,
-    // especially for dynamic imports. As a hack, bail out if the
-    // module status is already being instantiated.
-    if module.get_status() != v8::ModuleStatus::Uninstantiated {
-      return Ok(());
-    }
-
     tc_scope.set_slot(self as *const _);
-    let instantiate_result = module.instantiate_module2(
-      tc_scope,
-      Self::module_resolve_callback,
-      Self::module_source_callback,
-    );
+    let instantiate_result =
+      module.instantiate_module(tc_scope, Self::module_resolve_callback);
     tc_scope.remove_slot::<*const Self>();
     if instantiate_result.is_none() {
       let exception = tc_scope.exception().unwrap();
@@ -1031,7 +803,7 @@ impl ModuleMap {
     referrer: v8::Local<'s, v8::Module>,
   ) -> Option<v8::Local<'s, v8::Module>> {
     // SAFETY: `CallbackScope` can be safely constructed from `Local<Context>`
-    v8::callback_scope!(unsafe scope, context);
+    let scope = &mut unsafe { v8::CallbackScope::new(context) };
 
     let module_map =
       // SAFETY: We retrieve the pointer from the slot, having just set it a few stack frames up
@@ -1047,7 +819,7 @@ impl ModuleMap {
 
     let specifier_str = specifier.to_rust_string_lossy(scope);
 
-    let attributes = parse_import_attributes(
+    let assertions = parse_import_attributes(
       scope,
       import_attributes,
       ImportAttributesKind::StaticImport,
@@ -1056,72 +828,17 @@ impl ModuleMap {
       scope,
       &specifier_str,
       &referrer_name,
-      attributes,
+      assertions,
     );
     if let Some(module) = maybe_module {
       return Some(module);
     }
 
-    crate::error::throw_js_error_class(
-      scope,
-      &JsErrorBox::type_error(format!(
-        r#"Cannot resolve module "{specifier_str}" from "{referrer_name}""#
-      )),
+    let msg = format!(
+      r#"Cannot resolve module "{specifier_str}" from "{referrer_name}""#
     );
+    throw_type_error(scope, msg);
     None
-  }
-
-  fn module_source_callback<'s>(
-    context: v8::Local<'s, v8::Context>,
-    specifier: v8::Local<'s, v8::String>,
-    import_attributes: v8::Local<'s, v8::FixedArray>,
-    referrer: v8::Local<'s, v8::Module>,
-  ) -> Option<v8::Local<'s, v8::Object>> {
-    // SAFETY: `CallbackScope` can be safely constructed from `Local<Context>`
-    v8::callback_scope!(unsafe scope, context);
-
-    let module_map =
-      // SAFETY: We retrieve the pointer from the slot, having just set it a few stack frames up
-      unsafe { scope.get_slot::<*const Self>().unwrap().as_ref().unwrap() };
-
-    let specifier_str = specifier.to_rust_string_lossy(scope);
-    let referrer_global = v8::Global::new(scope, referrer);
-    let attributes = parse_import_attributes(
-      scope,
-      import_attributes,
-      ImportAttributesKind::StaticImport,
-    );
-    let requested_module_type =
-      get_requested_module_type_from_attributes(&attributes);
-    let module_reference = {
-      let module_map_data = module_map.data.borrow();
-      let referrer_info = module_map_data
-        .get_info_by_module(&referrer_global)
-        .expect("ModuleInfo not found");
-      let module_request = referrer_info
-        .requests
-        .iter()
-        .find(|r| {
-          r.specifier_key
-            .as_ref()
-            .is_some_and(|s| s == &specifier_str) && r.reference.requested_module_type == requested_module_type
-        })
-        .expect("ModuleInfo::requests did not contain a matching specifier_key when getting source");
-      module_request.reference.clone()
-    };
-    let key = ModuleSourceKey::from_reference(&module_reference);
-    if let Some(entry) = module_map.data.borrow().sources.get(&key) {
-      Some(v8::Local::new(scope, entry.as_ref()))
-    } else {
-      let message = v8::String::new(
-        scope,
-        &format!(r#"Module source can not be imported for "{specifier_str}""#),
-      )
-      .unwrap();
-      let exception = v8::Exception::reference_error(scope, message);
-      scope.throw_exception(exception);
-      None
-    }
   }
 
   /// Resolve provided module. This function calls out to `loader.resolve`,
@@ -1132,7 +849,7 @@ impl ModuleMap {
     specifier: &str,
     referrer: &str,
     kind: ResolutionKind,
-  ) -> Result<ModuleSpecifier, CoreError> {
+  ) -> Result<ModuleSpecifier, AnyError> {
     if specifier.starts_with("ext:")
       && !referrer.starts_with("ext:")
       && !referrer.starts_with("node:")
@@ -1145,24 +862,17 @@ impl ModuleMap {
       } else {
         referrer
       };
-      let msg = format!(
-        "Importing ext: modules is only allowed from ext: and node: modules. Tried to import {} from {}",
-        specifier, referrer
-      );
-      return Err(JsErrorBox::type_error(msg).into());
+      let msg = format!("Importing ext: modules is only allowed from ext: and node: modules. Tried to import {} from {}", specifier, referrer);
+      return Err(generic_error(msg));
     }
 
-    self
-      .loader
-      .borrow()
-      .resolve(specifier, referrer, kind)
-      .map_err(|e| e.into())
+    self.loader.borrow().resolve(specifier, referrer, kind)
   }
 
   /// Called by `module_resolve_callback` during module instantiation.
-  fn resolve_callback<'s, 'i>(
+  fn resolve_callback<'s>(
     &self,
-    scope: &mut v8::PinScope<'s, 'i>,
+    scope: &mut v8::HandleScope<'s>,
     specifier: &str,
     referrer: &str,
     import_attributes: HashMap<String, String>,
@@ -1171,7 +881,7 @@ impl ModuleMap {
       match self.resolve(specifier, referrer, ResolutionKind::Import) {
         Ok(s) => s,
         Err(e) => {
-          crate::error::throw_js_error_class(scope, &e);
+          throw_type_error(scope, e.to_string());
           return None;
         }
       };
@@ -1179,10 +889,10 @@ impl ModuleMap {
     let module_type =
       get_requested_module_type_from_attributes(&import_attributes);
 
-    if let Some(id) = self.get_id(resolved_specifier.as_str(), module_type)
-      && let Some(handle) = self.get_handle(id)
-    {
-      return Some(v8::Local::new(scope, handle));
+    if let Some(id) = self.get_id(resolved_specifier.as_str(), module_type) {
+      if let Some(handle) = self.get_handle(id) {
+        return Some(v8::Local::new(scope, handle));
+      }
     }
 
     None
@@ -1198,108 +908,63 @@ impl ModuleMap {
 
   pub(crate) async fn load_main(
     module_map_rc: Rc<ModuleMap>,
-    specifier: String,
-  ) -> Result<RecursiveModuleLoad, CoreError> {
-    let load = RecursiveModuleLoad::main(specifier, module_map_rc);
+    specifier: impl AsRef<str>,
+  ) -> Result<RecursiveModuleLoad, Error> {
+    let load =
+      RecursiveModuleLoad::main(specifier.as_ref(), module_map_rc.clone());
     load.prepare().await?;
     Ok(load)
   }
 
   pub(crate) async fn load_side(
     module_map_rc: Rc<ModuleMap>,
-    specifier: String,
-    kind: SideModuleKind,
-    code: Option<String>,
-  ) -> Result<RecursiveModuleLoad, CoreError> {
-    let load = RecursiveModuleLoad::side(specifier, module_map_rc, kind, code);
+    specifier: impl AsRef<str>,
+  ) -> Result<RecursiveModuleLoad, Error> {
+    let load =
+      RecursiveModuleLoad::side(specifier.as_ref(), module_map_rc.clone());
     load.prepare().await?;
     Ok(load)
   }
 
   // Initiate loading of a module graph imported using `import()`.
-  #[allow(clippy::too_many_arguments)]
   pub(crate) fn load_dynamic_import(
     self: Rc<Self>,
-    scope: &mut v8::PinScope,
-    specifier: String,
-    referrer: String,
+    specifier: &str,
+    referrer: &str,
     requested_module_type: RequestedModuleType,
-    phase: ModuleImportPhase,
     resolver_handle: v8::Global<v8::PromiseResolver>,
-    cped_handle: v8::Global<v8::Value>,
-  ) -> bool {
-    let resolve_result =
-      self.resolve(&specifier, &referrer, ResolutionKind::DynamicImport);
-
-    if phase == ModuleImportPhase::Evaluation
-      && let Ok(module_specifier) = &resolve_result
-      && let Some(id) = self
-        .data
-        .borrow()
-        .get_id(module_specifier.as_str(), &requested_module_type)
-    {
-      let module = self
-        .data
-        .borrow()
-        .get_handle(id)
-        .map(|handle| v8::Local::new(scope, handle))
-        .expect("Dyn import module info not found");
-
-      if module.get_status() == v8::ModuleStatus::Evaluated {
-        // Check if this module has a pending TLA (top-level await) evaluation.
-        let has_pending_tla = self
-          .pending_dyn_mod_evaluations
-          .borrow()
-          .iter()
-          .any(|pending| pending.module_id == id);
-
-        // Queue this resolver to be resolved when the TLA completes.
-        if has_pending_tla {
-          self
-            .pending_tla_waiters
-            .borrow_mut()
-            .entry(id)
-            .or_default()
-            .push(resolver_handle);
-          return false;
-        }
-
-        // No pending TLA, safe to resolve immediately
-        let resolver = resolver_handle.open(scope);
-        let module_namespace = module.get_module_namespace();
-        resolver.resolve(scope, module_namespace).unwrap();
-
-        return false;
-      }
-    }
-
+  ) {
     let load = RecursiveModuleLoad::dynamic_import(
       specifier,
       referrer,
-      requested_module_type,
-      phase,
+      requested_module_type.clone(),
       self.clone(),
     );
 
-    self.dynamic_import_map.borrow_mut().insert(
-      load.id,
-      DynImportState {
-        resolver: resolver_handle,
-        cped: cped_handle,
-        phase,
-      },
-    );
+    self
+      .dynamic_import_map
+      .borrow_mut()
+      .insert(load.id, resolver_handle);
 
+    let resolve_result =
+      self.resolve(specifier, referrer, ResolutionKind::DynamicImport);
     let fut = match resolve_result {
-      Ok(_) => async move { (load.id, load.prepare().await.map(|()| load)) }
-        .boxed_local(),
+      Ok(module_specifier) => {
+        if self
+          .data
+          .borrow()
+          .is_registered(module_specifier.as_str(), requested_module_type)
+        {
+          async move { (load.id, Ok(load)) }.boxed_local()
+        } else {
+          async move { (load.id, load.prepare().await.map(|()| load)) }
+            .boxed_local()
+        }
+      }
       Err(error) => async move { (load.id, Err(error)) }.boxed_local(),
     };
-
     self.preparing_dynamic_imports.borrow_mut().push(fut);
     self.preparing_dynamic_imports_pending.set(true);
-
-    true
   }
 
   pub(crate) fn has_pending_dynamic_imports(&self) -> bool {
@@ -1315,38 +980,37 @@ impl ModuleMap {
   }
 
   /// See [`JsRuntime::mod_evaluate`].
-  pub fn mod_evaluate<'s, 'i>(
+  pub fn mod_evaluate(
     self: &Rc<Self>,
-    scope: &mut v8::PinScope<'s, 'i>,
+    scope: &mut v8::HandleScope,
     id: ModuleId,
-  ) -> impl Future<Output = Result<(), CoreError>> + use<> {
-    v8::tc_scope!(tc_scope, scope);
+  ) -> impl Future<Output = Result<(), Error>> + Unpin {
+    let tc_scope = &mut v8::TryCatch::new(scope);
 
     let module = self
       .get_handle(id)
       .map(|handle| v8::Local::new(tc_scope, handle))
       .expect("ModuleInfo not found");
     let mut status = module.get_status();
-
-    // If the module is already evaluated, return early as there's nothing to do
-    if status == v8::ModuleStatus::Evaluated {
-      return Either::Left(futures::future::ready(Ok(())));
-    }
-
     assert_eq!(
       status,
       v8::ModuleStatus::Instantiated,
-      "Module not instantiated: {} ({})",
+      "{} {} ({})",
+      if status == v8::ModuleStatus::Evaluated {
+        "Module already evaluated. Perhaps you've re-provided a module or extension that was already included in the snapshot?"
+      } else {
+        "Module not instantiated"
+      },
       self.get_name_by_id(id).unwrap(),
       id,
     );
 
-    let (sender, receiver) = oneshot::channel::<Result<_, Box<JsError>>>();
+    let (sender, receiver) = oneshot::channel();
     let receiver = receiver.map(|res| {
-      res
-        .map(|r| r.map_err(|r| CoreErrorKind::Js(r).into_box()))
-        .unwrap_or_else(|_| Err(CoreErrorKind::ExecutionTerminated.into_box()))
-    });
+      res.unwrap_or_else(|_| {
+        bail!("Cannot evaluate module, because JavaScript execution has been terminated")
+      }
+    )});
 
     let Some(value) = module.evaluate(tc_scope) else {
       if tc_scope.has_terminated() || tc_scope.is_execution_terminating() {
@@ -1356,7 +1020,7 @@ impl ModuleMap {
       } else {
         debug_assert_eq!(module.get_status(), v8::ModuleStatus::Errored);
       }
-      return Either::Right(receiver);
+      return receiver;
     };
 
     self.pending_mod_evaluation.set(true);
@@ -1368,7 +1032,7 @@ impl ModuleMap {
       // This will be overridden in `exception_to_err_result()`.
       let exception = v8::undefined(tc_scope).into();
       sender
-        .send(exception_to_err_result(tc_scope, exception, true, false))
+        .send(exception_to_err_result(tc_scope, exception, false, false))
         .expect("Failed to send module evaluation error.");
     } else {
       debug_assert!(
@@ -1390,15 +1054,15 @@ impl ModuleMap {
       };
 
       // Create a ModEvaluate instance and stash it in an external
-      let evaluation = v8::External::new(
-        tc_scope,
-        Box::into_raw(Box::new(ModEvaluate {
-          module_map: self.clone(),
-          sender: Some(sender),
-          notify,
-          module,
-        })) as _,
-      );
+      let mod_evaluate_ptr = Box::into_raw(Box::new(ModEvaluate {
+        module_map: self.clone(),
+        sender: Some(sender),
+        notify,
+        module,
+      }));
+      let evaluation = v8::External::new(tc_scope, mod_evaluate_ptr as _);
+
+      self.mod_evaluate_ptr.set(Some(mod_evaluate_ptr));
 
       fn get_sender(arg: v8::Local<v8::Value>) -> ModEvaluate {
         let sender = v8::Local::<v8::External>::try_from(arg).unwrap();
@@ -1406,11 +1070,12 @@ impl ModuleMap {
       }
 
       let on_fulfilled = Function::builder(
-        |scope: &mut v8::PinScope<'_, '_>,
+        |scope: &mut v8::HandleScope<'_>,
          args: v8::FunctionCallbackArguments<'_>,
          _rv: v8::ReturnValue| {
           let mut sender = get_sender(args.data());
           sender.module_map.pending_mod_evaluation.set(false);
+          sender.module_map.mod_evaluate_ptr.take();
           sender.module_map.module_waker.wake();
           sender.notify(scope);
         },
@@ -1419,11 +1084,12 @@ impl ModuleMap {
       .build(tc_scope);
 
       let on_rejected = Function::builder(
-        |scope: &mut v8::PinScope<'_, '_>,
+        |scope: &mut v8::HandleScope<'_>,
          args: v8::FunctionCallbackArguments<'_>,
          _rv: v8::ReturnValue| {
           let mut sender = get_sender(args.data());
           sender.module_map.pending_mod_evaluation.set(false);
+          sender.module_map.mod_evaluate_ptr.take();
           sender.module_map.module_waker.wake();
           _ = sender.sender.take().unwrap().send(Ok(()));
           scope.throw_exception(args.get(0));
@@ -1449,6 +1115,7 @@ impl ModuleMap {
 
         // Unset pending mod evaluation as the handlers will never run. See debug_assert below.
         self.pending_mod_evaluation.set(false);
+        self.mod_evaluate_ptr.take();
 
         let mut sender = get_sender(evaluation.into());
         match promise.state() {
@@ -1466,7 +1133,7 @@ impl ModuleMap {
             // Module was rejected
             let err = promise.result(tc_scope);
             let err = JsError::from_v8_exception(tc_scope, err);
-            _ = sender.sender.take().unwrap().send(Err(err));
+            _ = sender.sender.take().unwrap().send(Err(err.into()));
           }
           PromiseState::Pending => {
             // User code shouldn't be able to both cause the runtime to fail and leave the promise as
@@ -1483,7 +1150,7 @@ impl ModuleMap {
       tc_scope.perform_microtask_checkpoint();
     }
 
-    Either::Right(receiver)
+    receiver
   }
 
   /// Helper function that allows to evaluate a module and ensure it's fully
@@ -1492,91 +1159,41 @@ impl ModuleMap {
   /// This is useful for evaluating internal modules that can't use Top-Level Await.
   pub(crate) fn mod_evaluate_sync(
     self: &Rc<Self>,
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     id: ModuleId,
-  ) -> Result<(), CoreError> {
-    v8::tc_scope!(let tc_scope, scope);
+  ) -> Result<(), Error> {
+    let mut receiver = self.mod_evaluate(scope, id);
 
-    let module = self
-      .get_handle(id)
-      .map(|handle| v8::Local::new(tc_scope, handle))
-      .expect("ModuleInfo not found");
-    let status = module.get_status();
-
-    // If the module is already evaluated, return early as there's nothing to do
-    if status == v8::ModuleStatus::Evaluated {
-      return Ok(());
-    }
-
-    assert_eq!(
-      status,
-      v8::ModuleStatus::Instantiated,
-      "Module not instantiated: {} ({})",
-      self.get_name_by_id(id).unwrap(),
-      id,
-    );
-
-    if module.is_graph_async() {
-      return Err(CoreErrorKind::TLA.into_box());
-    }
-
-    let Some(value) = module.evaluate(tc_scope) else {
-      let exception = tc_scope.exception().unwrap();
-      return Err(
-        CoreErrorKind::Js(JsError::from_v8_exception(tc_scope, exception))
-          .into_box(),
-      );
-    };
-
-    if let Some(exception) = tc_scope.exception() {
-      return Err(
-        CoreErrorKind::Js(JsError::from_v8_exception(tc_scope, exception))
-          .into_box(),
-      );
-    }
-
-    let status = module.get_status();
-    debug_assert!(
-      status == v8::ModuleStatus::Evaluated
-        || status == v8::ModuleStatus::Errored
-    );
-    let promise = v8::Local::<v8::Promise>::try_from(value)
-      .expect("Expected to get promise as module evaluation result");
-
-    promise.mark_as_handled();
-
-    match promise.state() {
-      PromiseState::Fulfilled => Ok(()),
-      PromiseState::Rejected => {
-        let err = promise.result(tc_scope);
-
-        let exception_state = JsRealm::exception_state_from_scope(tc_scope);
-        // TODO: remove after crrev.com/c/7595271
-        exception_state.track_promise_rejection(
-          tc_scope,
-          promise,
-          v8::PromiseRejectEvent::PromiseHandlerAddedAfterReject,
-          None,
-        );
-
-        Err(
-          CoreErrorKind::Js(JsError::from_v8_exception(tc_scope, err))
-            .into_box(),
-        )
+    // After evaluate_pending_module, if the module isn't fully evaluated
+    // and the resolver solved, it means the module or one of its imports
+    // uses TLA.
+    match receiver.poll_unpin(&mut Context::from_waker(noop_waker_ref())) {
+      Poll::Ready(result) => {
+        result.with_context(|| {
+          let specifier = self.get_name_by_id(id).unwrap();
+          format!("Couldn't execute '{specifier}'")
+        })?;
       }
-      PromiseState::Pending => {
-        unreachable!()
+      Poll::Pending => {
+        // Find the TLA location and return it as an error
+        let messages = self.find_stalled_top_level_await(scope);
+        assert!(!messages.is_empty());
+        let msg = v8::Local::new(scope, &messages[0]);
+        let js_error = JsError::from_v8_message(scope, msg);
+        return Err(Error::from(js_error))
+          .with_context(|| "Top-level await is not allowed in extensions");
       }
     }
+
+    Ok(())
   }
 
   fn dynamic_import_module_evaluate(
     &self,
-    scope: &mut v8::PinScope,
-    id: ModuleId,
+    scope: &mut v8::HandleScope,
     load_id: ModuleLoadId,
-    state: DynImportState,
-  ) -> Result<(), CoreError> {
+    id: ModuleId,
+  ) -> Result<(), Error> {
     let module_handle = self.get_handle(id).expect("ModuleInfo not found");
 
     let status = {
@@ -1600,11 +1217,7 @@ impl ModuleMap {
     // For more details see:
     // https://github.com/denoland/deno/issues/4908
     // https://v8.dev/features/top-level-await#module-execution-order
-    v8::tc_scope!(let tc_scope, scope);
-
-    let cped = v8::Local::new(tc_scope, state.cped);
-    tc_scope.set_continuation_preserved_embedder_data(cped);
-
+    let tc_scope = &mut v8::TryCatch::new(scope);
     let module = v8::Local::new(tc_scope, &module_handle);
     let maybe_value = module.evaluate(tc_scope);
 
@@ -1618,7 +1231,7 @@ impl ModuleMap {
       );
 
       fn wake_module(
-        scope: &mut v8::PinScope<'_, '_>,
+        scope: &mut v8::HandleScope<'_>,
         _args: v8::FunctionCallbackArguments<'_>,
         _rv: v8::ReturnValue,
       ) {
@@ -1654,7 +1267,9 @@ impl ModuleMap {
         .push(dyn_import_mod_evaluate);
       self.pending_dyn_mod_evaluations_pending.set(true);
     } else if tc_scope.has_terminated() || tc_scope.is_execution_terminating() {
-      return Err(CoreErrorKind::EvaluateDynamicImportedModule.into_box());
+      return Err(
+        generic_error("Cannot evaluate dynamically imported module, because JavaScript execution has been terminated.")
+      );
     } else {
       assert_eq!(status, v8::ModuleStatus::Errored);
     }
@@ -1663,7 +1278,7 @@ impl ModuleMap {
   }
 
   // Returns true if some dynamic import was resolved.
-  fn evaluate_dyn_imports(&self, scope: &mut v8::PinScope) -> bool {
+  fn evaluate_dyn_imports(&self, scope: &mut v8::HandleScope) -> bool {
     if !self.pending_dyn_mod_evaluations_pending.get() {
       return false;
     }
@@ -1690,7 +1305,7 @@ impl ModuleMap {
           v8::PromiseState::Rejected => {
             let exception = promise.result(scope);
             let exception = v8::Global::new(scope, exception);
-            Some(Err((pending_dyn_evaluate.load_id, module_id, exception)))
+            Some(Err((pending_dyn_evaluate.load_id, exception)))
           }
         }
       };
@@ -1700,11 +1315,9 @@ impl ModuleMap {
         match result {
           Ok((dyn_import_id, module_id)) => {
             self.dynamic_import_resolve(scope, dyn_import_id, module_id);
-            self.resolve_tla_waiters(scope, module_id);
           }
-          Err((dyn_import_id, module_id, exception)) => {
-            self.dynamic_import_reject(scope, dyn_import_id, exception.clone());
-            self.reject_tla_waiters(scope, module_id, exception);
+          Err((dyn_import_id, exception)) => {
+            self.dynamic_import_reject(scope, dyn_import_id, exception);
           }
         }
       }
@@ -1716,47 +1329,9 @@ impl ModuleMap {
     resolved_any
   }
 
-  /// Resolve all waiters that are waiting for a module's TLA to complete.
-  fn resolve_tla_waiters(&self, scope: &mut v8::PinScope, module_id: ModuleId) {
-    let waiters = self.pending_tla_waiters.borrow_mut().remove(&module_id);
-    if let Some(waiters) = waiters
-      && let Some(module) = self
-        .data
-        .borrow()
-        .get_handle(module_id)
-        .map(|handle| v8::Local::new(scope, handle))
-    {
-      let module_namespace = module.get_module_namespace();
-
-      for resolver_handle in waiters {
-        let resolver = resolver_handle.open(scope);
-        resolver.resolve(scope, module_namespace).unwrap();
-      }
-      scope.perform_microtask_checkpoint();
-    }
-  }
-
-  /// Reject all waiters that are waiting for a module's TLA to complete.
-  fn reject_tla_waiters(
-    &self,
-    scope: &mut v8::PinScope,
-    module_id: ModuleId,
-    exception: v8::Global<v8::Value>,
-  ) {
-    let waiters = self.pending_tla_waiters.borrow_mut().remove(&module_id);
-    if let Some(waiters) = waiters {
-      let exception = v8::Local::new(scope, exception);
-      for resolver_handle in waiters {
-        let resolver = resolver_handle.open(scope);
-        resolver.reject(scope, exception).unwrap();
-      }
-      scope.perform_microtask_checkpoint();
-    }
-  }
-
   pub(crate) fn dynamic_import_reject(
     &self,
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     id: ModuleLoadId,
     exception: v8::Global<v8::Value>,
   ) {
@@ -1764,8 +1339,7 @@ impl ModuleMap {
       .dynamic_import_map
       .borrow_mut()
       .remove(&id)
-      .expect("Invalid dynamic import id")
-      .resolver;
+      .expect("Invalid dynamic import id");
     let resolver = resolver_handle.open(scope);
 
     let exception = v8::Local::new(scope, exception);
@@ -1775,7 +1349,7 @@ impl ModuleMap {
 
   pub(crate) fn dynamic_import_resolve(
     &self,
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     id: ModuleLoadId,
     mod_id: ModuleId,
   ) {
@@ -1783,8 +1357,7 @@ impl ModuleMap {
       .dynamic_import_map
       .borrow_mut()
       .remove(&id)
-      .expect("Invalid dynamic import id")
-      .resolver;
+      .expect("Invalid dynamic import id");
     let resolver = resolver_handle.open(scope);
 
     let module = self
@@ -1811,8 +1384,8 @@ impl ModuleMap {
   pub(crate) fn poll_progress(
     &self,
     cx: &mut Context,
-    scope: &mut v8::PinScope,
-  ) -> Result<(), CoreError> {
+    scope: &mut v8::HandleScope,
+  ) -> Result<(), Error> {
     let mut has_evaluated = true;
 
     // TODO(mmastrac): We register this waker unconditionally because we occasionally need to re-run
@@ -1839,7 +1412,7 @@ impl ModuleMap {
     while has_evaluated {
       has_evaluated = false;
       loop {
-        let poll_imports = self.poll_prepare_dyn_imports(cx, scope);
+        let poll_imports = self.poll_prepare_dyn_imports(cx, scope)?;
         assert!(poll_imports.is_ready());
 
         let poll_imports = self.poll_dyn_imports(cx, scope)?;
@@ -1862,10 +1435,10 @@ impl ModuleMap {
   fn poll_prepare_dyn_imports(
     &self,
     cx: &mut Context,
-    scope: &mut v8::PinScope,
-  ) -> Poll<()> {
+    scope: &mut v8::HandleScope,
+  ) -> Poll<Result<(), Error>> {
     if !self.preparing_dynamic_imports_pending.get() {
-      return Poll::Ready(());
+      return Poll::Ready(Ok(()));
     }
 
     loop {
@@ -1883,11 +1456,11 @@ impl ModuleMap {
             self
               .pending_dynamic_imports
               .borrow_mut()
-              .push(StreamExt::into_future(load));
+              .push(load.into_future());
             self.pending_dynamic_imports_pending.set(true);
           }
           Err(err) => {
-            let exception = err.to_v8_error(scope);
+            let exception = to_v8_type_error(scope, err);
             self.dynamic_import_reject(scope, dyn_import_id, exception);
           }
         }
@@ -1899,15 +1472,15 @@ impl ModuleMap {
       self
         .preparing_dynamic_imports_pending
         .set(!self.preparing_dynamic_imports.borrow().is_empty());
-      return Poll::Ready(());
+      return Poll::Ready(Ok(()));
     }
   }
 
   fn poll_dyn_imports(
     &self,
     cx: &mut Context,
-    scope: &mut v8::PinScope,
-  ) -> Poll<Result<(), CoreError>> {
+    scope: &mut v8::HandleScope,
+  ) -> Poll<Result<(), Error>> {
     if !self.pending_dynamic_imports_pending.get() {
       return Poll::Ready(Ok(()));
     }
@@ -1923,85 +1496,55 @@ impl ModuleMap {
         let mut load = load_stream_poll.1;
         let dyn_import_id = load.id;
 
-        match maybe_result {
-          Some(load_stream_result) => {
-            match load_stream_result {
-              Ok((request, info)) => {
-                // A module (not necessarily the one dynamically imported) has been
-                // fetched. Create and register it, and if successful, poll for the
-                // next recursive-load event related to this dynamic import.
-                let register_result =
-                  load.register_and_recurse(scope, &request, info);
+        if let Some(load_stream_result) = maybe_result {
+          match load_stream_result {
+            Ok((request, info)) => {
+              // A module (not necessarily the one dynamically imported) has been
+              // fetched. Create and register it, and if successful, poll for the
+              // next recursive-load event related to this dynamic import.
+              let register_result =
+                load.register_and_recurse(scope, &request, info);
 
-                match register_result {
-                  Ok(()) => {
-                    // Keep importing until it's fully drained
-                    self
-                      .pending_dynamic_imports
-                      .borrow_mut()
-                      .push(StreamExt::into_future(load));
-                    self.pending_dynamic_imports_pending.set(true);
-                  }
-                  Err(err) => {
-                    let exception = match err {
-                      ModuleError::Exception(e) => e,
-                      ModuleError::Core(e) => e.to_v8_error(scope),
-                      ModuleError::Concrete(e) => {
-                        CoreErrorKind::Module(e).to_v8_error(scope)
-                      }
-                    };
-                    self.dynamic_import_reject(scope, dyn_import_id, exception)
-                  }
+              match register_result {
+                Ok(()) => {
+                  // Keep importing until it's fully drained
+                  self
+                    .pending_dynamic_imports
+                    .borrow_mut()
+                    .push(load.into_future());
+                  self.pending_dynamic_imports_pending.set(true);
                 }
-              }
-              Err(err) => {
-                // A non-javascript error occurred; this could be due to an invalid
-                // module specifier, or a problem with the source map, or a failure
-                // to fetch the module source code.
-                let exception = err.to_v8_error(scope);
-                self.dynamic_import_reject(scope, dyn_import_id, exception);
-              }
-            }
-          }
-          _ => {
-            let state = self
-              .dynamic_import_map
-              .borrow()
-              .get(&dyn_import_id)
-              .unwrap()
-              .clone();
-            match state.phase {
-              ModuleImportPhase::Defer | ModuleImportPhase::Evaluation => {
-                // The top-level module from a dynamic import has been instantiated.
-                // Load is done.
-                let module_id =
-                  load.root_module_id.expect("Root module should be loaded");
-                let result = self.instantiate_module(scope, module_id);
-                if let Err(exception) = result {
-                  self.dynamic_import_reject(scope, dyn_import_id, exception);
-                }
-                self.dynamic_import_module_evaluate(
-                  scope,
-                  module_id,
-                  dyn_import_id,
-                  state,
-                )?;
-              }
-              ModuleImportPhase::Source => {
-                let module_reference = load.root_module_reference.as_ref().expect("Root module reference had to have been resolved to get here.");
-                let key = ModuleSourceKey::from_reference(module_reference);
-                let source = {
-                  let data = self.data.borrow();
-                  let source = data.sources.get(&key).expect("Source had to have been inserted successfully, or recursion would error.").as_ref();
-                  v8::Local::new(scope, source).into()
-                };
-                {
-                  let resolver = state.resolver.open(scope);
-                  resolver.resolve(scope, source).unwrap();
+                Err(err) => {
+                  let exception = match err {
+                    ModuleError::Exception(e) => e,
+                    ModuleError::Other(e) => to_v8_type_error(scope, e),
+                  };
+                  self.dynamic_import_reject(scope, dyn_import_id, exception)
                 }
               }
             }
+            Err(err) => {
+              // A non-javascript error occurred; this could be due to a an invalid
+              // module specifier, or a problem with the source map, or a failure
+              // to fetch the module source code.
+              let exception = to_v8_type_error(scope, err);
+              self.dynamic_import_reject(scope, dyn_import_id, exception);
+            }
           }
+        } else {
+          // The top-level module from a dynamic import has been instantiated.
+          // Load is done.
+          let module_id =
+            load.root_module_id.expect("Root module should be loaded");
+          let result = self.instantiate_module(scope, module_id);
+          if let Err(exception) = result {
+            self.dynamic_import_reject(scope, dyn_import_id, exception);
+          }
+          self.dynamic_import_module_evaluate(
+            scope,
+            dyn_import_id,
+            module_id,
+          )?;
         }
 
         // Continue polling for more ready dynamic imports.
@@ -2016,10 +1559,7 @@ impl ModuleMap {
     }
   }
 
-  fn poll_code_cache_ready(
-    &self,
-    cx: &mut Context,
-  ) -> Poll<Result<(), CoreError>> {
+  fn poll_code_cache_ready(&self, cx: &mut Context) -> Poll<Result<(), Error>> {
     if !self.pending_code_cache_ready.get() {
       return Poll::Ready(Ok(()));
     }
@@ -2039,27 +1579,15 @@ impl ModuleMap {
     }
   }
 
-  pub(crate) fn get_module<'s, 'i>(
-    &self,
-    scope: &v8::PinScope<'s, 'i>,
-    module_id: ModuleId,
-  ) -> Option<v8::Local<'s, v8::Module>> {
-    self
-      .data
-      .borrow()
-      .get_handle(module_id)
-      .map(|g| v8::Local::new(scope, g))
-  }
-
   /// Returns the namespace object of a module.
   ///
   /// This is only available after module evaluation has completed.
   /// This function panics if module has not been instantiated.
   pub fn get_module_namespace(
     &self,
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     module_id: ModuleId,
-  ) -> Result<v8::Global<v8::Object>, CoreError> {
+  ) -> Result<v8::Global<v8::Object>, Error> {
     let module_handle = self
       .data
       .borrow()
@@ -2070,8 +1598,7 @@ impl ModuleMap {
 
     if module.get_status() == v8::ModuleStatus::Errored {
       let exception = module.get_exception();
-      return exception_to_err_result(scope, exception, false, false)
-        .map_err(|e| CoreErrorKind::Js(e).into_box());
+      return exception_to_err_result(scope, exception, false, false);
     }
 
     assert!(matches!(
@@ -2080,14 +1607,15 @@ impl ModuleMap {
     ));
 
     let module_namespace: v8::Local<v8::Object> =
-      v8::Local::try_from(module.get_module_namespace())?;
+      v8::Local::try_from(module.get_module_namespace())
+        .map_err(|err: v8::DataError| generic_error(err.to_string()))?;
 
     Ok(v8::Global::new(scope, module_namespace))
   }
 
   fn get_stalled_top_level_await_message_for_module(
     &self,
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     module_id: ModuleId,
   ) -> Vec<v8::Global<v8::Message>> {
     let data = self.data.borrow();
@@ -2110,7 +1638,7 @@ impl ModuleMap {
 
   pub(crate) fn find_stalled_top_level_await(
     &self,
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
   ) -> Vec<v8::Global<v8::Message>> {
     // First check if that's root module
     let root_module_id = self
@@ -2152,26 +1680,26 @@ impl ModuleMap {
   /// passed to this method.
   pub(crate) fn lazy_load_es_module_with_code(
     &self,
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     module_specifier: &str,
     source_code: ModuleCodeString,
     code_cache_info: Option<CodeCacheInfo>,
-  ) -> Result<v8::Global<v8::Value>, CoreError> {
+  ) -> Result<v8::Global<v8::Value>, Error> {
     let specifier = ModuleSpecifier::parse(module_specifier)?;
     let mod_id = self
       .new_es_module(
         scope,
         false,
-        specifier.into(),
+        specifier.clone(),
         source_code,
         false,
         code_cache_info,
       )
-      .map_err(|e| e.into_error(scope, false, true))?;
+      .map_err(|e| e.into_any_error(scope, false, true))?;
 
     self.instantiate_module(scope, mod_id).map_err(|e| {
       let exception = v8::Local::new(scope, e);
-      exception_to_err(scope, exception, false, true)
+      exception_to_err_result::<()>(scope, exception, false, true).unwrap_err()
     })?;
 
     let module_handle = self.get_handle(mod_id).unwrap();
@@ -2185,8 +1713,7 @@ impl ModuleMap {
     let result = promise.result(scope);
     if !result.is_undefined() {
       return Err(
-        CoreErrorKind::Js(exception_to_err(scope, result, false, true))
-          .into_box(),
+        exception_to_err_result::<()>(scope, result, false, true).unwrap_err(),
       );
     }
 
@@ -2204,13 +1731,11 @@ impl ModuleMap {
     code: ModuleCodeString,
   ) {
     let data = self.data.borrow_mut();
-    assert!(
-      data
-        .lazy_esm_sources
-        .borrow_mut()
-        .insert(specifier, code)
-        .is_none()
-    );
+    assert!(data
+      .lazy_esm_sources
+      .borrow_mut()
+      .insert(specifier, code)
+      .is_none());
   }
 
   /// Lazy load and evaluate an ES module. Only modules that have been added
@@ -2218,9 +1743,9 @@ impl ModuleMap {
   /// `ModuleMapData::lazy_esm_sources`), not _any, random_ module.
   pub(crate) fn lazy_load_esm_module(
     &self,
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     module_specifier: &str,
-  ) -> Result<v8::Global<v8::Value>, CoreError> {
+  ) -> Result<v8::Global<v8::Value>, Error> {
     let lazy_esm_sources = self.data.borrow().lazy_esm_sources.clone();
     let loader = LazyEsmModuleLoader::new(lazy_esm_sources);
 
@@ -2240,15 +1765,8 @@ impl ModuleMap {
 
     let specifier = ModuleSpecifier::parse(module_specifier)?;
 
-    let load_response = loader.load(
-      &specifier,
-      None,
-      ModuleLoadOptions {
-        is_dynamic_import: false,
-        is_synchronous: false,
-        requested_module_type: RequestedModuleType::None,
-      },
-    );
+    let load_response =
+      loader.load(&specifier, None, false, RequestedModuleType::None);
 
     let source = match load_response {
       ModuleLoadResponse::Sync(result) => result,
@@ -2277,14 +1795,13 @@ impl ModuleMap {
 // Clippy thinks the return value doesn't need to be an Option, it's unaware
 // of the mapping that MapFnFrom<F> does for ResolveModuleCallback.
 #[allow(clippy::unnecessary_wraps)]
-pub(crate) fn synthetic_module_evaluation_steps<'s>(
-  context: v8::Local<'s, v8::Context>,
-  module: v8::Local<'s, v8::Module>,
-) -> Option<v8::Local<'s, v8::Value>> {
+pub(crate) fn synthetic_module_evaluation_steps<'a>(
+  context: v8::Local<'a, v8::Context>,
+  module: v8::Local<v8::Module>,
+) -> Option<v8::Local<'a, v8::Value>> {
   // SAFETY: `CallbackScope` can be safely constructed from `Local<Context>`
-  v8::callback_scope!(unsafe scope, context);
-  v8::tc_scope!(tc_scope, scope);
-
+  let scope = &mut unsafe { v8::CallbackScope::new(context) };
+  let tc_scope = &mut v8::TryCatch::new(scope);
   let module_map = JsRealm::module_map_from(tc_scope);
 
   let handle = v8::Global::<v8::Module>::new(tc_scope, module);
@@ -2300,11 +1817,9 @@ pub(crate) fn synthetic_module_evaluation_steps<'s>(
     let value = v8::Local::new(tc_scope, export_value);
 
     // This should never fail
-    assert!(
-      module
-        .set_synthetic_module_export(tc_scope, name, value)
-        .unwrap()
-    );
+    assert!(module
+      .set_synthetic_module_export(tc_scope, name, value)
+      .unwrap());
     assert!(!tc_scope.has_caught());
   }
 
@@ -2316,298 +1831,21 @@ pub(crate) fn synthetic_module_evaluation_steps<'s>(
   Some(resolver.get_promise(tc_scope).into())
 }
 
-pub fn script_origin<'s, 'i>(
-  s: &mut v8::PinScope<'s, 'i>,
-  resource_name: v8::Local<'s, v8::String>,
-  is_module: bool,
-  host_defined_options: Option<v8::Local<'s, v8::Data>>,
-) -> v8::ScriptOrigin<'s> {
+pub fn module_origin<'a>(
+  s: &mut v8::HandleScope<'a>,
+  resource_name: v8::Local<'a, v8::String>,
+) -> v8::ScriptOrigin<'a> {
+  let source_map_url = v8::String::empty(s);
   v8::ScriptOrigin::new(
     s,
     resource_name.into(),
     0,
     0,
     false,
-    0,
-    None,
+    123,
+    source_map_url.into(),
+    true,
     false,
-    false,
-    is_module,
-    host_defined_options,
+    true,
   )
-}
-
-fn render_js_wasm_module(specifier: &str, wasm_deps: WasmDeps) -> String {
-  struct ImportInfo {
-    key_escaped: String,
-    escaped_named_imports: Vec<String>,
-  }
-
-  fn aggregate_wasm_module_imports<'a>(
-    imports: &'a [wasm_dep_analyzer::Import],
-  ) -> IndexMap<&'a str, ImportInfo> {
-    let mut imports_map = IndexMap::with_capacity(imports.len());
-
-    for import in imports {
-      let entry =
-        imports_map
-          .entry(import.module)
-          .or_insert_with(|| ImportInfo {
-            key_escaped: import.module.escape_default().to_string(),
-            escaped_named_imports: Vec::new(),
-          });
-      entry
-        .escaped_named_imports
-        .push(import.name.escape_default().to_string());
-    }
-
-    imports_map
-  }
-
-  let aggregated_imports = aggregate_wasm_module_imports(&wasm_deps.imports);
-  let escaped_export_names = wasm_deps
-    .exports
-    .iter()
-    .map(|e| {
-      if e.name == "default" {
-        Cow::Borrowed(e.name)
-      } else {
-        Cow::Owned(e.name.escape_default().to_string())
-      }
-    })
-    .collect::<Vec<_>>();
-
-  StringBuilder::build(|builder| {
-    builder.append("import source wasmMod from \"");
-    builder.append(specifier);
-    builder.append("\";\n");
-
-    if !aggregated_imports.is_empty() {
-      for (i, (_, import_info)) in aggregated_imports.iter().enumerate() {
-        builder.append("import { ");
-        for (name_index, named_import) in import_info.escaped_named_imports.iter().enumerate() {
-          if name_index > 0 {
-            builder.append(", ");
-          }
-          builder.append('"');
-          builder.append(named_import);
-          builder.append("\" as import_");
-          builder.append(i);
-          builder.append('_');
-          builder.append(name_index);
-        }
-        builder.append(" } from \"");
-        builder.append(&import_info.key_escaped);
-        builder.append("\";\n");
-      }
-
-      builder.append("const importsObject = {\n");
-
-      for (i, (_, import_info)) in aggregated_imports.iter().enumerate() {
-        builder.append("  \"");
-        builder.append(&import_info.key_escaped);
-        builder.append("\": {\n");
-
-        for (name_index, named_import) in import_info.escaped_named_imports.iter().enumerate() {
-          builder.append("    \"");
-          builder.append(named_import);
-          builder.append("\": import_");
-          builder.append(i);
-          builder.append('_');
-          builder.append(name_index);
-          builder.append(",\n");
-        }
-
-        builder.append("  },\n");
-      }
-
-      builder.append("};\n");
-
-      builder.append("const modInstance = new import.meta.WasmInstance(wasmMod, importsObject);\n");
-    } else {
-      builder.append(
-        "const modInstance = new import.meta.WasmInstance(wasmMod);\n"
-      );
-    }
-
-    for (idx, escaped_name) in escaped_export_names.iter().enumerate() {
-      if escaped_name == "default" {
-        builder.append("export default modInstance.exports.");
-        builder.append(escaped_name);
-        builder.append(";\n");
-      } else {
-        builder.append("const export");
-        builder.append(idx);
-        builder.append(" = modInstance.exports[\"");
-        builder.append(escaped_name);
-        builder.append("\"];\nexport { export");
-        builder.append(idx);
-        builder.append(" as \"");
-        builder.append(escaped_name);
-        builder.append("\" };\n");
-      }
-    }
-  }).unwrap()
-}
-
-#[test]
-fn test_render_js_wasm_module() {
-  let deps = WasmDeps {
-    imports: vec![],
-    exports: vec![],
-  };
-  let rendered = render_js_wasm_module("./foo.wasm", deps);
-  pretty_assertions::assert_eq!(
-    rendered,
-    r#"import source wasmMod from "./foo.wasm";
-const modInstance = new import.meta.WasmInstance(wasmMod);
-"#,
-  );
-
-  let deps = WasmDeps {
-    imports: vec![
-      wasm_dep_analyzer::Import {
-        name: "foo",
-        module: "./import.js",
-        import_type: wasm_dep_analyzer::ImportType::Tag(
-          wasm_dep_analyzer::TagType {
-            kind: 1,
-            type_index: 1,
-          },
-        ),
-      },
-      wasm_dep_analyzer::Import {
-        name: "bar",
-        module: "./import.js",
-        import_type: wasm_dep_analyzer::ImportType::Function(1),
-      },
-      wasm_dep_analyzer::Import {
-        name: "fizz",
-        module: "./import.js",
-        import_type: wasm_dep_analyzer::ImportType::Function(2),
-      },
-      wasm_dep_analyzer::Import {
-        name: "buzz",
-        module: "./buzz.js",
-        import_type: wasm_dep_analyzer::ImportType::Function(3),
-      },
-    ],
-    exports: vec![
-      wasm_dep_analyzer::Export {
-        name: "export1",
-        index: 0,
-        export_type: wasm_dep_analyzer::ExportType::Function(Ok(
-          wasm_dep_analyzer::FunctionSignature {
-            params: vec![],
-            returns: vec![],
-          },
-        )),
-      },
-      wasm_dep_analyzer::Export {
-        name: "export2",
-        index: 1,
-        export_type: wasm_dep_analyzer::ExportType::Table,
-      },
-      wasm_dep_analyzer::Export {
-        name: "export3",
-        index: 2,
-        export_type: wasm_dep_analyzer::ExportType::Memory,
-      },
-      wasm_dep_analyzer::Export {
-        name: "export4",
-        index: 3,
-        export_type: wasm_dep_analyzer::ExportType::Global(Ok(
-          wasm_dep_analyzer::GlobalType {
-            value_type: wasm_dep_analyzer::ValueType::F32,
-            mutability: false,
-          },
-        )),
-      },
-      wasm_dep_analyzer::Export {
-        name: "export5",
-        index: 4,
-        export_type: wasm_dep_analyzer::ExportType::Tag,
-      },
-      wasm_dep_analyzer::Export {
-        name: "export6",
-        index: 5,
-        export_type: wasm_dep_analyzer::ExportType::Unknown,
-      },
-      wasm_dep_analyzer::Export {
-        name: "default",
-        index: 6,
-        export_type: wasm_dep_analyzer::ExportType::Function(Ok(
-          wasm_dep_analyzer::FunctionSignature {
-            params: vec![],
-            returns: vec![],
-          },
-        )),
-      },
-    ],
-  };
-  let rendered = render_js_wasm_module("./foo.wasm", deps);
-  pretty_assertions::assert_eq!(
-    rendered,
-    r#"import source wasmMod from "./foo.wasm";
-import { "foo" as import_0_0, "bar" as import_0_1, "fizz" as import_0_2 } from "./import.js";
-import { "buzz" as import_1_0 } from "./buzz.js";
-const importsObject = {
-  "./import.js": {
-    "foo": import_0_0,
-    "bar": import_0_1,
-    "fizz": import_0_2,
-  },
-  "./buzz.js": {
-    "buzz": import_1_0,
-  },
-};
-const modInstance = new import.meta.WasmInstance(wasmMod, importsObject);
-const export0 = modInstance.exports["export1"];
-export { export0 as "export1" };
-const export1 = modInstance.exports["export2"];
-export { export1 as "export2" };
-const export2 = modInstance.exports["export3"];
-export { export2 as "export3" };
-const export3 = modInstance.exports["export4"];
-export { export3 as "export4" };
-const export4 = modInstance.exports["export5"];
-export { export4 as "export5" };
-const export5 = modInstance.exports["export6"];
-export { export5 as "export6" };
-export default modInstance.exports.default;
-"#,
-  );
-
-  let deps = WasmDeps {
-    imports: vec![wasm_dep_analyzer::Import {
-      name: "\n",
-      module: "\n",
-      import_type: wasm_dep_analyzer::ImportType::Function(1),
-    }],
-    exports: vec![wasm_dep_analyzer::Export {
-      name: "\n",
-      index: 0,
-      export_type: wasm_dep_analyzer::ExportType::Function(Ok(
-        wasm_dep_analyzer::FunctionSignature {
-          params: vec![],
-          returns: vec![],
-        },
-      )),
-    }],
-  };
-  let rendered = render_js_wasm_module("./bar.wasm", deps);
-  pretty_assertions::assert_eq!(
-    rendered,
-    r#"import source wasmMod from "./bar.wasm";
-import { "\n" as import_0_0 } from "\n";
-const importsObject = {
-  "\n": {
-    "\n": import_0_0,
-  },
-};
-const modInstance = new import.meta.WasmInstance(wasmMod, importsObject);
-const export0 = modInstance.exports["\n"];
-export { export0 as "\n" };
-"#,
-  );
 }

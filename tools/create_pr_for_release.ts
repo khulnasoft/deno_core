@@ -1,11 +1,7 @@
 #!/usr/bin/env -S deno run -A --lock=tools/deno.lock.json
-// Copyright 2018-2025 the Deno authors. MIT license.
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 import { DenoWorkspace } from "./deno_core_workspace.ts";
-import { $ } from "@deno/rust-automation";
-import {
-  createOctoKit,
-  getGitHubRepository,
-} from "@deno/rust-automation/github-actions";
+import { $, createOctoKit, getGitHubRepository } from "./deps.ts";
 
 const octoKit = createOctoKit();
 const workspace = await DenoWorkspace.load();

@@ -1,4 +1,4 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 import {
   op_worker_await_close,
   op_worker_parent,
@@ -9,7 +9,7 @@ import {
 } from "ext:core/ops";
 
 const privateConstructor = Symbol();
-let parentWorker: Worker | null = null;
+let parentWorker = null;
 
 export class Worker {
   // deno-lint-ignore no-explicit-any

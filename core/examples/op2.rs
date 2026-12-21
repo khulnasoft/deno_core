@@ -1,14 +1,14 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 use anyhow::Context;
+use deno_core::anyhow::Error;
 use deno_core::*;
 use std::rc::Rc;
 
 #[op2]
 fn op_use_state(
   state: &mut OpState,
-  #[scoped] callback: v8::Global<v8::Function>,
-) -> Result<(), deno_error::JsErrorBox> {
+  #[global] callback: v8::Global<v8::Function>,
+) -> Result<(), Error> {
   state.put(callback);
   Ok(())
 }
@@ -21,7 +21,7 @@ extension!(
   docs = "A small example demonstrating op2 usage.", "Contains one op."
 );
 
-fn main() -> Result<(), anyhow::Error> {
+fn main() -> Result<(), Error> {
   let module_name = "test.js";
   let module_code = "
       op2_sample.use_state(() => {
@@ -32,7 +32,7 @@ fn main() -> Result<(), anyhow::Error> {
 
   let mut js_runtime = JsRuntime::new(deno_core::RuntimeOptions {
     module_loader: Some(Rc::new(FsModuleLoader)),
-    extensions: vec![op2_sample::init()],
+    extensions: vec![op2_sample::init_ops_and_esm()],
     ..Default::default()
   });
 
@@ -49,8 +49,7 @@ fn main() -> Result<(), anyhow::Error> {
 
     let result = js_runtime.mod_evaluate(mod_id);
     js_runtime.run_event_loop(Default::default()).await?;
-    result.await?;
-    Ok::<(), anyhow::Error>(())
+    result.await
   };
 
   tokio::runtime::Builder::new_current_thread()

@@ -1,5 +1,4 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 use serde::Serialize;
 use serde_json::json;
 use serde_v8::BigInt;
@@ -46,8 +45,8 @@ fn sercheck<T: Serialize>(val: T, code: &str, pollute: bool) -> bool {
   v8_do(|| {
     // Setup isolate
     let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
-    v8::scope!(handle_scope, isolate);
-    let context = v8::Context::new(handle_scope, Default::default());
+    let handle_scope = &mut v8::HandleScope::new(isolate);
+    let context = v8::Context::new(handle_scope);
     let scope = &mut v8::ContextScope::new(handle_scope, context);
 
     // Load util functions
@@ -56,7 +55,7 @@ fn sercheck<T: Serialize>(val: T, code: &str, pollute: bool) -> bool {
       js_exec(scope, JS_POLLUTE);
     }
     // TryCatch scope (to catch pollution exceptions)
-    v8::tc_scope!(scope, scope);
+    let scope = &mut v8::TryCatch::new(scope);
 
     // Set value as "x" in global scope
     let global = context.global(scope);
@@ -80,7 +79,7 @@ fn sercheck<T: Serialize>(val: T, code: &str, pollute: bool) -> bool {
 }
 
 macro_rules! sertest {
-  ($fn_name:ident, $rust:expr_2021, $src:expr_2021) => {
+  ($fn_name:ident, $rust:expr, $src:expr) => {
     #[test]
     fn $fn_name() {
       assert!(
@@ -94,7 +93,7 @@ macro_rules! sertest {
 }
 
 macro_rules! sertest_polluted {
-  ($fn_name:ident, $rust:expr_2021, $src:expr_2021) => {
+  ($fn_name:ident, $rust:expr, $src:expr) => {
     #[test]
     fn $fn_name() {
       assert!(

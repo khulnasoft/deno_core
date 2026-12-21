@@ -1,5 +1,4 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -16,12 +15,12 @@ fn main() {
 
   {
     let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
-    v8::scope!(handle_scope, isolate);
-    let context = v8::Context::new(handle_scope, Default::default());
+    let handle_scope = &mut v8::HandleScope::new(isolate);
+    let context = v8::Context::new(handle_scope);
     let scope = &mut v8::ContextScope::new(handle_scope, context);
 
     fn exec<'s>(
-      scope: &mut v8::PinScope<'s, '_>,
+      scope: &mut v8::HandleScope<'s>,
       src: &str,
     ) -> v8::Local<'s, v8::Value> {
       let code = v8::String::new(scope, src).unwrap();

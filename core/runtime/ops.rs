@@ -1,18 +1,19 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
+use crate::ops::*;
+use anyhow::Error;
+use futures::future::Future;
+use serde::Deserialize;
+use serde_v8::from_v8;
+use serde_v8::V8Sliceable;
+use std::borrow::Cow;
+use std::ffi::c_void;
+use std::mem::MaybeUninit;
+use std::ptr::NonNull;
+use v8::WriteOptions;
 
 use super::op_driver::OpDriver;
 use super::op_driver::OpScheduling;
 use super::op_driver::V8RetValMapper;
-use crate::ops::*;
-use deno_error::JsErrorClass;
-use serde::Deserialize;
-use serde_v8::V8Sliceable;
-use serde_v8::from_v8;
-use std::borrow::Cow;
-use std::ffi::c_void;
-use std::future::Future;
-use std::mem::MaybeUninit;
-use std::ptr::NonNull;
 
 /// The default string buffer size on the stack that prevents mallocs in some
 /// string functions. Keep in mind that Windows only offers 1MB stacks by default,
@@ -48,7 +49,7 @@ pub fn map_async_op_infallible<R: 'static>(
 }
 
 #[inline(always)]
-pub fn map_async_op_fallible<R: 'static, E: JsErrorClass + 'static>(
+pub fn map_async_op_fallible<R: 'static, E: Into<Error> + 'static>(
   ctx: &OpCtx,
   lazy: bool,
   deferred: bool,
@@ -63,26 +64,6 @@ pub fn map_async_op_fallible<R: 'static, E: JsErrorClass + 'static>(
     op,
     rv_map,
   )
-}
-
-macro_rules! try_integer_some {
-  ($n:ident $type:ident $is:ident) => {
-    if $n.$is() {
-      // SAFETY: v8 handles can be transmuted
-      let n: &v8::$type = unsafe { std::mem::transmute($n) };
-      return Some(az::wrapping_cast::<_, _>(n.value()));
-    }
-  };
-}
-
-macro_rules! try_number_int_some {
-  ($n:ident $type:ident $is:ident $trunc:ident) => {
-    if $n.$is() {
-      // SAFETY: v8 handles can be transmuted
-      let n: &v8::$type = unsafe { std::mem::transmute($n) };
-      return Some(az::wrapping_cast::<_, _>(n.value().trunc() as $trunc));
-    }
-  };
 }
 
 macro_rules! try_number_some {
@@ -105,33 +86,41 @@ macro_rules! try_bignum {
   };
 }
 
+pub fn opstate_borrow<T: 'static>(state: &OpState) -> &T {
+  state.borrow()
+}
+
+pub fn opstate_borrow_mut<T: 'static>(state: &mut OpState) -> &mut T {
+  state.borrow_mut()
+}
+
 pub fn to_u32_option(number: &v8::Value) -> Option<u32> {
-  try_integer_some!(number Integer is_uint32);
-  try_integer_some!(number Int32 is_int32);
-  try_number_int_some!(number Number is_number u64);
+  try_number_some!(number Integer is_uint32);
+  try_number_some!(number Int32 is_int32);
+  try_number_some!(number Number is_number);
   try_bignum!(number u64_value);
   None
 }
 
 pub fn to_i32_option(number: &v8::Value) -> Option<i32> {
-  try_integer_some!(number Uint32 is_uint32);
-  try_integer_some!(number Int32 is_int32);
-  try_number_int_some!(number Number is_number i64);
+  try_number_some!(number Uint32 is_uint32);
+  try_number_some!(number Int32 is_int32);
+  try_number_some!(number Number is_number);
   try_bignum!(number i64_value);
   None
 }
 
 pub fn to_u64_option(number: &v8::Value) -> Option<u64> {
-  try_integer_some!(number Integer is_uint32);
-  try_integer_some!(number Int32 is_int32);
+  try_number_some!(number Integer is_uint32);
+  try_number_some!(number Int32 is_int32);
   try_number_some!(number Number is_number);
   try_bignum!(number u64_value);
   None
 }
 
 pub fn to_i64_option(number: &v8::Value) -> Option<i64> {
-  try_integer_some!(number Integer is_uint32);
-  try_integer_some!(number Int32 is_int32);
+  try_number_some!(number Integer is_uint32);
+  try_number_some!(number Int32 is_int32);
   try_number_some!(number Number is_number);
   try_bignum!(number u64_value);
   None
@@ -168,25 +157,23 @@ unsafe fn latin1_to_utf8(
   inbuf: *const u8,
   outbuf: *mut u8,
 ) -> usize {
-  unsafe {
-    let mut output = 0;
-    let mut input = 0;
-    while input < input_length {
-      let char = *(inbuf.add(input));
-      if char < 0x80 {
-        *(outbuf.add(output)) = char;
-        output += 1;
-      } else {
-        // Top two bits
-        *(outbuf.add(output)) = (char >> 6) | 0b1100_0000;
-        // Bottom six bits
-        *(outbuf.add(output + 1)) = (char & 0b0011_1111) | 0b1000_0000;
-        output += 2;
-      }
-      input += 1;
+  let mut output = 0;
+  let mut input = 0;
+  while input < input_length {
+    let char = *(inbuf.add(input));
+    if char < 0x80 {
+      *(outbuf.add(output)) = char;
+      output += 1;
+    } else {
+      // Top two bits
+      *(outbuf.add(output)) = (char >> 6) | 0b1100_0000;
+      // Bottom six bits
+      *(outbuf.add(output + 1)) = (char & 0b0011_1111) | 0b1000_0000;
+      output += 2;
     }
-    output
+    input += 1;
   }
+  output
 }
 
 /// Converts a [`v8::fast_api::FastApiOneByteString`] to either an owned string, or a borrowed string, depending on whether it fits into the
@@ -235,22 +222,22 @@ pub fn to_string_ptr(string: &v8::fast_api::FastApiOneByteString) -> String {
 
   // SAFETY: We're allocating a buffer of 2x the input size, writing valid UTF-8, then turning that into a string
   unsafe {
-    // Create an uninitialized buffer of `capacity` bytes.
-    let mut buffer = Vec::<u8>::with_capacity(capacity);
+    // Create an uninitialized buffer of `capacity` bytes. We need to be careful here to avoid
+    // accidentally creating a slice of u8 which would be invalid.
+    let layout = std::alloc::Layout::from_size_align(capacity, 1).unwrap();
+    let out = std::alloc::alloc(layout);
 
-    let written =
-      latin1_to_utf8(input_buf.len(), input_buf.as_ptr(), buffer.as_mut_ptr());
+    let written = latin1_to_utf8(input_buf.len(), input_buf.as_ptr(), out);
 
     debug_assert!(written <= capacity);
-    buffer.set_len(written);
     // We know it's valid UTF-8, so make a string
-    String::from_utf8_unchecked(buffer)
+    String::from_raw_parts(out, written, capacity)
   }
 }
 
 pub fn to_cow_byte_ptr(
   string: &v8::fast_api::FastApiOneByteString,
-) -> Cow<'_, [u8]> {
+) -> Cow<[u8]> {
   string.as_bytes().into()
 }
 
@@ -304,21 +291,25 @@ pub fn to_cow_one_byte(
     return Err("expected one-byte String");
   }
 
-  // Create an uninitialized buffer of `capacity` bytes.
-  let mut buffer = Vec::<u8>::with_capacity(capacity);
-  // Write the buffer to a slice made from this uninitialized data
-  string.write_one_byte_uninit_v2(
-    scope,
-    0,
-    buffer.spare_capacity_mut(),
-    v8::WriteFlags::empty(),
-  );
+  // Create an uninitialized buffer of `capacity` bytes. We need to be careful here to avoid
+  // accidentally creating a slice of u8 which would be invalid.
+  unsafe {
+    let layout = std::alloc::Layout::from_size_align(capacity, 1).unwrap();
+    let out = std::alloc::alloc(layout);
 
-  // SAFETY: We initialized bytes from `0..capacity` in
-  // `write_one_byte_uninit` above.
-  unsafe { buffer.set_len(capacity) };
+    // Write the buffer to a slice made from this uninitialized data
+    {
+      let buffer = std::slice::from_raw_parts_mut(out as _, capacity);
+      string.write_one_byte_uninit(
+        scope,
+        buffer,
+        0,
+        WriteOptions::NO_NULL_TERMINATION,
+      );
+    }
 
-  Ok(Cow::Owned(buffer))
+    Ok(Vec::from_raw_parts(out, capacity, capacity).into())
+  }
 }
 
 /// Converts from a raw [`v8::Value`] to the expected V8 data type.
@@ -349,9 +340,9 @@ where
   }
 }
 
-pub fn serde_v8_to_rust<'a, 's, 'i, T: Deserialize<'a>>(
-  scope: &mut v8::PinScope<'s, 'i>,
-  input: v8::Local<'s, v8::Value>,
+pub fn serde_v8_to_rust<'a, T: Deserialize<'a>>(
+  scope: &mut v8::HandleScope,
+  input: v8::Local<v8::Value>,
 ) -> serde_v8::Result<T> {
   from_v8(scope, input)
 }
@@ -365,35 +356,33 @@ where
   v8::Local<'a, T::V8>: TryFrom<v8::Local<'a, v8::Value>>,
   v8::Local<'a, v8::ArrayBufferView>: From<v8::Local<'a, T::V8>>,
 {
-  let (store, offset, length) = match v8::Local::<T::V8>::try_from(input) {
-    Ok(buf) => {
+  let (store, offset, length) =
+    if let Ok(buf) = v8::Local::<T::V8>::try_from(input) {
       let buf: v8::Local<v8::ArrayBufferView> = buf.into();
       let Some(buffer) = buf.get_backing_store() else {
         return Err("buffer missing");
       };
       (buffer, buf.byte_offset(), buf.byte_length())
-    }
-    _ => {
+    } else {
       return Err("expected typed ArrayBufferView");
-    }
-  };
+    };
   let slice =
     unsafe { serde_v8::V8Slice::from_parts(store, offset..(offset + length)) };
   Ok(slice)
 }
 
 /// Retrieve a [`serde_v8::V8Slice`] from a typed array in an [`v8::ArrayBufferView`].
-pub fn to_v8_slice_detachable<'s, 'i, T>(
-  scope: &mut v8::PinScope<'s, 'i>,
-  input: v8::Local<'s, v8::Value>,
+pub fn to_v8_slice_detachable<'a, T>(
+  scope: &mut v8::HandleScope,
+  input: v8::Local<'a, v8::Value>,
 ) -> Result<serde_v8::V8Slice<T>, &'static str>
 where
   T: V8Sliceable,
-  v8::Local<'s, T::V8>: TryFrom<v8::Local<'s, v8::Value>>,
-  v8::Local<'s, v8::ArrayBufferView>: From<v8::Local<'s, T::V8>>,
+  v8::Local<'a, T::V8>: TryFrom<v8::Local<'a, v8::Value>>,
+  v8::Local<'a, v8::ArrayBufferView>: From<v8::Local<'a, T::V8>>,
 {
-  let (store, offset, length) = match v8::Local::<T::V8>::try_from(input) {
-    Ok(buf) => {
+  let (store, offset, length) =
+    if let Ok(buf) = v8::Local::<T::V8>::try_from(input) {
       let buf: v8::Local<v8::ArrayBufferView> = buf.into();
       let Some(buffer) = buf.buffer(scope) else {
         return Err("buffer missing");
@@ -408,11 +397,9 @@ where
       }
       buffer.detach(None);
       res
-    }
-    _ => {
+    } else {
       return Err("expected typed ArrayBufferView");
-    }
-  };
+    };
   let slice =
     unsafe { serde_v8::V8Slice::from_parts(store, offset..(offset + length)) };
   Ok(slice)
@@ -425,24 +412,22 @@ where
 /// Callers must ensure that the returned slice does not outlive the [`v8::BackingStore`] of the
 /// [`v8::ArrayBuffer`].
 pub unsafe fn to_slice_buffer(
-  input: v8::Local<'_, v8::Value>,
+  input: v8::Local<v8::Value>,
 ) -> Result<&mut [u8], &'static str> {
-  unsafe {
-    let Ok(buf) = v8::Local::<v8::ArrayBuffer>::try_from(input) else {
-      return Err("expected ArrayBuffer");
-    };
-    let len = buf.byte_length();
-    let slice = if len > 0 {
-      if let Some(ptr) = buf.data() {
-        std::slice::from_raw_parts_mut(ptr.as_ptr() as _, len)
-      } else {
-        &mut []
-      }
+  let Ok(buf) = v8::Local::<v8::ArrayBuffer>::try_from(input) else {
+    return Err("expected ArrayBuffer");
+  };
+  let len = buf.byte_length();
+  let slice = if len > 0 {
+    if let Some(ptr) = buf.data() {
+      std::slice::from_raw_parts_mut(ptr.as_ptr() as _, len)
     } else {
       &mut []
-    };
-    Ok(slice)
-  }
+    }
+  } else {
+    &mut []
+  };
+  Ok(slice)
 }
 
 /// Retrieve a byte slice from a [`v8::ArrayBuffer`], avoiding the intermediate [`v8::BackingStore`].
@@ -452,29 +437,27 @@ pub unsafe fn to_slice_buffer(
 /// Callers must ensure that the returned slice does not outlive the [`v8::BackingStore`] of the
 /// [`v8::ArrayBuffer`].
 pub unsafe fn to_slice_buffer_any(
-  input: v8::Local<'_, v8::Value>,
+  input: v8::Local<v8::Value>,
 ) -> Result<&mut [u8], &'static str> {
-  unsafe {
-    let (data, len) = {
-      if let Ok(buf) = v8::Local::<v8::ArrayBufferView>::try_from(input) {
-        (NonNull::new(buf.data()), buf.byte_length())
-      } else if let Ok(buf) = v8::Local::<v8::ArrayBuffer>::try_from(input) {
-        (buf.data(), buf.byte_length())
-      } else {
-        return Err("expected ArrayBuffer or ArrayBufferView");
-      }
-    };
-    let slice = if len > 0 {
-      if let Some(ptr) = data {
-        std::slice::from_raw_parts_mut(ptr.as_ptr() as _, len)
-      } else {
-        &mut []
-      }
+  let (data, len) = {
+    if let Ok(buf) = v8::Local::<v8::ArrayBufferView>::try_from(input) {
+      (NonNull::new(buf.data()), buf.byte_length())
+    } else if let Ok(buf) = v8::Local::<v8::ArrayBuffer>::try_from(input) {
+      (buf.data(), buf.byte_length())
+    } else {
+      return Err("expected ArrayBuffer or ArrayBufferView");
+    }
+  };
+  let slice = if len > 0 {
+    if let Some(ptr) = data {
+      std::slice::from_raw_parts_mut(ptr.as_ptr() as _, len)
     } else {
       &mut []
-    };
-    Ok(slice)
-  }
+    }
+  } else {
+    &mut []
+  };
+  Ok(slice)
 }
 
 /// Retrieve a [`serde_v8::V8Slice`] from a [`v8::ArrayBuffer`].
@@ -532,30 +515,31 @@ pub fn to_v8_slice_any(
 #[allow(clippy::print_stdout, clippy::print_stderr, clippy::unused_async)]
 #[cfg(all(test, not(miri)))]
 mod tests {
+  use crate::convert::Number;
+  use crate::convert::Smi;
+  use crate::error::generic_error;
+  use crate::error::AnyError;
+  use crate::error::JsError;
+  use crate::external;
+  use crate::external::ExternalPointer;
+  use crate::op2;
+  use crate::runtime::JsRuntimeState;
   use crate::FromV8;
   use crate::GarbageCollected;
   use crate::JsRuntime;
   use crate::OpState;
   use crate::RuntimeOptions;
   use crate::ToV8;
-  use crate::convert::Number;
-  use crate::convert::Smi;
-  use crate::convert::Uint8Array;
-  use crate::error::CoreError;
-  use crate::error::CoreErrorKind;
-  use crate::external;
-  use crate::external::ExternalPointer;
-  use crate::op2;
-  use crate::runtime::JsRuntimeState;
+  use anyhow::bail;
+  use anyhow::Error;
   use bytes::BytesMut;
-  use deno_error::JsErrorBox;
+  use futures::Future;
   use serde::Deserialize;
   use serde::Serialize;
   use serde_v8::JsBuffer;
   use std::borrow::Cow;
   use std::cell::Cell;
   use std::cell::RefCell;
-  use std::future::Future;
   use std::rc::Rc;
   use std::time::Duration;
 
@@ -602,18 +586,19 @@ mod tests {
       op_test_v8_type_handle_scope,
       op_test_v8_type_handle_scope_obj,
       op_test_v8_type_handle_scope_result,
+      op_test_v8_global,
       op_test_serde_v8,
       op_jsruntimestate,
       op_state_rc,
       op_state_ref,
       op_state_mut,
+      op_state_mut_attr,
+      op_state_multi_attr,
       op_buffer_slice,
       op_buffer_jsbuffer,
       op_buffer_ptr,
       op_buffer_slice_32,
       op_buffer_ptr_32,
-      op_buffer_slice_f32,
-      op_buffer_ptr_f32,
       op_buffer_slice_f64,
       op_buffer_ptr_f64,
       op_buffer_slice_unsafe_callback,
@@ -658,17 +643,6 @@ mod tests {
       op_smi_to_from_v8,
       op_number_to_from_v8,
       op_bool_to_from_v8,
-
-      op_create_buf_u8,
-      op_create_buf_u16,
-      op_create_buf_u32,
-      op_create_buf_u64,
-      op_create_buf_i8,
-      op_create_buf_i16,
-      op_create_buf_i32,
-      op_create_buf_i64,
-      op_create_buf_f32,
-      op_create_buf_f64,
     ],
     state = |state| {
       state.put(1234u32);
@@ -691,13 +665,13 @@ mod tests {
   }
 
   /// Run a test for a single op.
-  fn run_test2(repeat: usize, op: &str, test: &str) -> Result<(), CoreError> {
+  fn run_test2(repeat: usize, op: &str, test: &str) -> Result<(), AnyError> {
     let mut runtime = JsRuntime::new(RuntimeOptions {
-      extensions: vec![testing::init()],
+      extensions: vec![testing::init_ops_and_esm()],
       ..Default::default()
     });
     let err_mapper =
-      |err| JsErrorBox::generic(format!("{op} test failed ({test}): {err:?}"));
+      |err| generic_error(format!("{op} test failed ({test}): {err:?}"));
     runtime
       .execute_script(
         "",
@@ -731,7 +705,7 @@ mod tests {
       ),
     )?;
     if FAIL.with(|b| b.get()) {
-      Err(JsErrorBox::generic(format!("{op} test failed ({test})")).into())
+      Err(generic_error(format!("{op} test failed ({test})")))
     } else {
       Ok(())
     }
@@ -742,13 +716,13 @@ mod tests {
     repeat: usize,
     op: &str,
     test: &str,
-  ) -> Result<(), anyhow::Error> {
+  ) -> Result<(), AnyError> {
     let mut runtime = JsRuntime::new(RuntimeOptions {
-      extensions: vec![testing::init()],
+      extensions: vec![testing::init_ops_and_esm()],
       ..Default::default()
     });
     let err_mapper =
-      |err| JsErrorBox::generic(format!("{op} test failed ({test}): {err:?}"));
+      |err| generic_error(format!("{op} test failed ({test}): {err:?}"));
     runtime
       .execute_script(
         "",
@@ -786,7 +760,7 @@ mod tests {
 
     runtime.run_event_loop(Default::default()).await?;
     if FAIL.with(|b| b.get()) {
-      Err(JsErrorBox::generic(format!("{op} test failed ({test})")).into())
+      Err(generic_error(format!("{op} test failed ({test})")))
     } else {
       Ok(())
     }
@@ -888,27 +862,26 @@ mod tests {
   }
 
   #[op2(fast)]
-  pub fn op_test_result_void_switch() -> Result<(), JsErrorBox> {
+  pub fn op_test_result_void_switch() -> Result<(), AnyError> {
     let count = RETURN_COUNT.with(|count| {
       let new = count.get() + 1;
       count.set(new);
       new
     });
     if count > 5000 {
-      Err(JsErrorBox::generic("failed!!!"))
+      Err(generic_error("failed!!!"))
     } else {
       Ok(())
     }
   }
 
   #[op2(fast)]
-  pub fn op_test_result_void_err() -> Result<(), JsErrorBox> {
-    Err(JsErrorBox::generic("failed!!!"))
+  pub fn op_test_result_void_err() -> Result<(), AnyError> {
+    Err(generic_error("failed!!!"))
   }
 
-  #[allow(clippy::unnecessary_wraps)]
   #[op2(fast)]
-  pub fn op_test_result_void_ok() -> Result<(), JsErrorBox> {
+  pub fn op_test_result_void_ok() -> Result<(), AnyError> {
     Ok(())
   }
 
@@ -929,8 +902,8 @@ mod tests {
   }
 
   #[tokio::test(flavor = "current_thread")]
-  pub async fn test_op_result_void_switch()
-  -> Result<(), Box<dyn std::error::Error>> {
+  pub async fn test_op_result_void_switch(
+  ) -> Result<(), Box<dyn std::error::Error>> {
     RETURN_COUNT.with(|count| count.set(0));
     let err = run_test2(
       JIT_ITERATIONS,
@@ -938,28 +911,25 @@ mod tests {
       "op_test_result_void_switch();",
     )
     .expect_err("Expected this to fail");
-    let CoreErrorKind::Js(js_err) = err.into_kind() else {
-      unreachable!();
-    };
+    let js_err = err.downcast::<JsError>().unwrap();
     assert_eq!(js_err.message, Some("failed!!!".into()));
     assert_eq!(RETURN_COUNT.with(|count| count.get()), 5001);
     Ok(())
   }
 
   #[op2(fast)]
-  pub fn op_test_result_primitive_err() -> Result<u32, JsErrorBox> {
-    Err(JsErrorBox::generic("failed!!!"))
+  pub fn op_test_result_primitive_err() -> Result<u32, AnyError> {
+    Err(generic_error("failed!!!"))
   }
 
-  #[allow(clippy::unnecessary_wraps)]
   #[op2(fast)]
-  pub fn op_test_result_primitive_ok() -> Result<u32, JsErrorBox> {
+  pub fn op_test_result_primitive_ok() -> Result<u32, AnyError> {
     Ok(123)
   }
 
   #[tokio::test]
-  pub async fn test_op_result_primitive()
-  -> Result<(), Box<dyn std::error::Error>> {
+  pub async fn test_op_result_primitive(
+  ) -> Result<(), Box<dyn std::error::Error>> {
     run_test2(
       JIT_ITERATIONS,
       "op_test_result_primitive_err",
@@ -979,11 +949,11 @@ mod tests {
   }
 
   #[op2(fast)]
-  pub fn op_test_bool_result(b: bool) -> Result<bool, JsErrorBox> {
+  pub fn op_test_bool_result(b: bool) -> Result<bool, AnyError> {
     if b {
       Ok(true)
     } else {
-      Err(JsErrorBox::generic("false!!!"))
+      Err(generic_error("false!!!"))
     }
   }
 
@@ -1013,12 +983,12 @@ mod tests {
   }
 
   #[op2(fast)]
-  pub fn op_test_float_result(a: f32, b: f64) -> Result<f64, JsErrorBox> {
+  pub fn op_test_float_result(a: f32, b: f64) -> Result<f64, AnyError> {
     let a = a as f64;
     if a + b >= 0. {
       Ok(a + b)
     } else {
-      Err(JsErrorBox::generic("negative!!!"))
+      Err(generic_error("negative!!!"))
     }
   }
 
@@ -1068,12 +1038,12 @@ mod tests {
       &format!("assert(op_test_bigint_i64({}n) == {}n)", i64::MAX, i64::MAX),
     )?;
     run_test2(
-      JIT_ITERATIONS,
+       JIT_ITERATIONS,
       "op_test_bigint_i64_as_number",
       "assert(op_test_bigint_i64_as_number(Number.MAX_SAFE_INTEGER) == Number.MAX_SAFE_INTEGER)",
     )?;
     run_test2(
-      JIT_ITERATIONS,
+       JIT_ITERATIONS,
       "op_test_bigint_i64_as_number",
       "assert(op_test_bigint_i64_as_number(Number.MIN_SAFE_INTEGER) == Number.MIN_SAFE_INTEGER)",
     )?;
@@ -1182,7 +1152,7 @@ mod tests {
     run_test2(
       10,
       "op_test_string_roundtrip_char_onebyte",
-      "try { op_test_string_roundtrip_char_onebyte('\\u1000'); assert(false); } catch (e) {}",
+      "try { op_test_string_roundtrip_char_onebyte('\\u1000'); assert(false); } catch (e) {}"
     )?;
 
     Ok(())
@@ -1263,7 +1233,7 @@ mod tests {
   #[op2(fast)]
   pub fn op_test_v8_types<'s>(
     s: &v8::String,
-    s2: v8::Local<'s, v8::String>,
+    s2: v8::Local<v8::String>,
     s3: v8::Local<'s, v8::String>,
   ) -> u32 {
     if s.same_value(s2.into()) {
@@ -1303,8 +1273,8 @@ mod tests {
   }
 
   #[op2]
-  pub fn op_test_v8_type_handle_scope<'s, 'i>(
-    scope: &mut v8::PinScope<'s, 'i>,
+  pub fn op_test_v8_type_handle_scope<'s>(
+    scope: &mut v8::HandleScope<'s>,
     s: &v8::String,
   ) -> v8::Local<'s, v8::String> {
     let s = s.to_rust_string_lossy(scope);
@@ -1313,8 +1283,8 @@ mod tests {
 
   /// Extract whatever lives in "key" from the object.
   #[op2]
-  pub fn op_test_v8_type_handle_scope_obj<'s, 'i>(
-    scope: &mut v8::PinScope<'s, 'i>,
+  pub fn op_test_v8_type_handle_scope_obj<'s>(
+    scope: &mut v8::HandleScope<'s>,
     o: &v8::Object,
   ) -> Option<v8::Local<'s, v8::Value>> {
     let key = v8::String::new(scope, "key").unwrap().into();
@@ -1323,14 +1293,14 @@ mod tests {
 
   /// Extract whatever lives in "key" from the object.
   #[op2]
-  pub fn op_test_v8_type_handle_scope_result<'s, 'i>(
-    scope: &mut v8::PinScope<'s, 'i>,
+  pub fn op_test_v8_type_handle_scope_result<'s>(
+    scope: &mut v8::HandleScope<'s>,
     o: &v8::Object,
-  ) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
+  ) -> Result<v8::Local<'s, v8::Value>, AnyError> {
     let key = v8::String::new(scope, "key").unwrap().into();
     o.get(scope, key)
       .filter(|v| !v.is_null_or_undefined())
-      .ok_or(JsErrorBox::generic("error!!!"))
+      .ok_or(generic_error("error!!!"))
   }
 
   #[tokio::test]
@@ -1376,10 +1346,25 @@ mod tests {
     }
 
     // Test the error case for op_test_v8_type_handle_scope_result
+    run_test2(1, "op_test_v8_type_handle_scope_result", "try { op_test_v8_type_handle_scope_result({}); assert(false); } catch (e) {}")?;
+    Ok(())
+  }
+
+  #[op2]
+  pub fn op_test_v8_global(
+    scope: &mut v8::HandleScope,
+    #[global] s: v8::Global<v8::String>,
+  ) -> u32 {
+    let s = s.open(scope);
+    s.length() as _
+  }
+
+  #[tokio::test]
+  pub async fn test_op_v8_global() -> Result<(), Box<dyn std::error::Error>> {
     run_test2(
       1,
-      "op_test_v8_type_handle_scope_result",
-      "try { op_test_v8_type_handle_scope_result({}); assert(false); } catch (e) {}",
+      "op_test_v8_global",
+      "assert(op_test_v8_global('hello world') == 11)",
     )?;
     Ok(())
   }
@@ -1438,18 +1423,45 @@ mod tests {
     *state.borrow_mut() = value;
   }
 
+  #[op2(fast)]
+  pub fn op_state_mut_attr(#[state] value: &mut u32, new_value: u32) -> u32 {
+    let old_value = *value;
+    *value = new_value;
+    old_value
+  }
+
+  #[op2(fast)]
+  pub fn op_state_multi_attr(
+    #[state] value32: &u32,
+    #[state] value16: &u16,
+    #[state] value8: Option<&u8>,
+  ) -> u32 {
+    assert_eq!(value8, None);
+    *value32 + *value16 as u32
+  }
+
   #[tokio::test]
   pub async fn test_op_state() -> Result<(), Box<dyn std::error::Error>> {
     run_test2(
-      JIT_ITERATIONS,
+       JIT_ITERATIONS,
       "op_state_rc",
       "if (__index__ == 0) { op_state_rc(__index__) } else { assert(op_state_rc(__index__) == __index__ - 1) }",
+    )?;
+    run_test2(
+       JIT_ITERATIONS,
+      "op_state_mut_attr",
+      "if (__index__ == 0) { op_state_mut_attr(__index__) } else { assert(op_state_mut_attr(__index__) == __index__ - 1) }",
     )?;
     run_test2(JIT_ITERATIONS, "op_state_mut", "op_state_mut(__index__)")?;
     run_test2(
       JIT_ITERATIONS,
       "op_state_ref",
       "assert(op_state_ref() == 1234)",
+    )?;
+    run_test2(
+      JIT_ITERATIONS,
+      "op_state_multi_attr",
+      "assert(op_state_multi_attr() == 11234)",
     )?;
     Ok(())
   }
@@ -1535,45 +1547,12 @@ mod tests {
     }
   }
 
-  #[op2(fast)]
-  pub fn op_buffer_slice_f32(
-    #[buffer] input: &[f32],
-    #[number] inlen: usize,
-    #[buffer] output: &mut [f32],
-    #[number] outlen: usize,
-  ) {
-    assert_eq!(inlen, input.len());
-    assert_eq!(outlen, output.len());
-    if inlen > 0 && outlen > 0 {
-      output[0] = input[0];
-    }
-  }
-
-  #[op2(fast)]
-  pub fn op_buffer_ptr_f32(
-    #[buffer] input: *const f32,
-    #[number] inlen: usize,
-    #[buffer] output: *mut f32,
-    #[number] outlen: usize,
-  ) {
-    if inlen > 0 && outlen > 0 {
-      // SAFETY: for test
-      unsafe { std::ptr::write(output, std::ptr::read(input)) }
-    }
-  }
-
   #[tokio::test]
   pub async fn test_op_buffer_slice() -> Result<(), Box<dyn std::error::Error>>
   {
     for (op, op_ptr, arr, size) in [
       ("op_buffer_slice", "op_buffer_ptr", "Uint8Array", 1),
       ("op_buffer_slice_32", "op_buffer_ptr_32", "Uint32Array", 4),
-      (
-        "op_buffer_slice_f32",
-        "op_buffer_ptr_f32",
-        "Float32Array",
-        4,
-      ),
       (
         "op_buffer_slice_f64",
         "op_buffer_ptr_f64",
@@ -1676,8 +1655,8 @@ mod tests {
   }
 
   #[tokio::test]
-  pub async fn test_op_buffer_jsbuffer()
-  -> Result<(), Box<dyn std::error::Error>> {
+  pub async fn test_op_buffer_jsbuffer(
+  ) -> Result<(), Box<dyn std::error::Error>> {
     run_test2(
       JIT_ITERATIONS,
       "op_buffer_jsbuffer",
@@ -1739,7 +1718,7 @@ mod tests {
       "assert(op_buffer_any(new Uint32Array([1,2,3,4,0x01010101])) == 14);",
     )?;
     run_test2(
-      JIT_ITERATIONS,
+       JIT_ITERATIONS,
       "op_buffer_any",
       "assert(op_buffer_any(new DataView(new Uint8Array([1,2,3,4]).buffer)) == 10);",
     )?;
@@ -1752,8 +1731,8 @@ mod tests {
   }
 
   #[tokio::test]
-  pub async fn test_op_buffer_any_length()
-  -> Result<(), Box<dyn std::error::Error>> {
+  pub async fn test_op_buffer_any_length(
+  ) -> Result<(), Box<dyn std::error::Error>> {
     run_test2(
       JIT_ITERATIONS,
       "op_buffer_any_length",
@@ -1812,8 +1791,8 @@ mod tests {
   }
 
   #[tokio::test]
-  pub async fn test_op_arraybuffer_slice()
-  -> Result<(), Box<dyn std::error::Error>> {
+  pub async fn test_op_arraybuffer_slice(
+  ) -> Result<(), Box<dyn std::error::Error>> {
     // Zero-length buffers
     run_test2(
       JIT_ITERATIONS,
@@ -1833,11 +1812,11 @@ mod tests {
   }
 
   // TODO(mmastrac): This is a dangerous op that we'll use to test resizable buffers in a later pass.
-  #[op2(fast)]
-  pub fn op_buffer_slice_unsafe_callback<'s, 'i>(
-    scope: &mut v8::PinScope<'s, 'i>,
-    buffer: v8::Local<'s, v8::ArrayBuffer>,
-    callback: v8::Local<'s, v8::Function>,
+  #[op2]
+  pub fn op_buffer_slice_unsafe_callback(
+    scope: &mut v8::HandleScope,
+    buffer: v8::Local<v8::ArrayBuffer>,
+    callback: v8::Local<v8::Function>,
   ) {
     println!("{:?}", buffer.data());
     let recv = callback.into();
@@ -1903,8 +1882,8 @@ mod tests {
   }
 
   #[tokio::test]
-  pub async fn test_op_buffer_bytesmut()
-  -> Result<(), Box<dyn std::error::Error>> {
+  pub async fn test_op_buffer_bytesmut(
+  ) -> Result<(), Box<dyn std::error::Error>> {
     run_test2(
       10,
       "op_buffer_bytesmut",
@@ -1919,13 +1898,7 @@ mod tests {
     pub value: u32,
   }
 
-  unsafe impl GarbageCollected for TestResource {
-    fn trace(&self, _visitor: &mut v8::cppgc::Visitor) {}
-
-    fn get_name(&self) -> &'static std::ffi::CStr {
-      c"TestResource"
-    }
-  }
+  impl GarbageCollected for TestResource {}
 
   #[op2]
   #[cppgc]
@@ -1945,7 +1918,7 @@ mod tests {
     }
   }
 
-  #[op2]
+  #[op2(async)]
   #[smi]
   pub async fn op_test_get_cppgc_resource(
     #[cppgc] resource: &TestResource,
@@ -2064,7 +2037,7 @@ mod tests {
   #[tokio::test]
   pub async fn test_typed_external() -> Result<(), Box<dyn std::error::Error>> {
     run_test2(
-      JIT_ITERATIONS,
+       JIT_ITERATIONS,
       "op_typed_external, op_typed_external_process, op_typed_external_take",
       "let external = op_typed_external(); op_typed_external_process(external); assert(op_typed_external_take(external) == 43);",
     )?;
@@ -2072,16 +2045,18 @@ mod tests {
   }
 
   #[op2(nofast)]
-  fn op_isolate_run_microtasks(isolate: &mut v8::Isolate) {
-    isolate.perform_microtask_checkpoint();
+  fn op_isolate_run_microtasks(isolate: *mut v8::Isolate) {
+    // SAFETY: testing
+    unsafe { isolate.as_mut().unwrap().perform_microtask_checkpoint() };
   }
 
   #[op2(nofast)]
   fn op_isolate_queue_microtask(
-    isolate: &mut v8::Isolate,
-    cb: v8::Local<'_, v8::Function>,
+    isolate: *mut v8::Isolate,
+    cb: v8::Local<v8::Function>,
   ) {
-    isolate.enqueue_microtask(cb);
+    // SAFETY: testing
+    unsafe { isolate.as_mut().unwrap().enqueue_microtask(cb) };
   }
 
   #[tokio::test]
@@ -2094,7 +2069,7 @@ mod tests {
     Ok(())
   }
 
-  #[op2]
+  #[op2(async)]
   async fn op_async_void() {}
 
   #[tokio::test]
@@ -2104,19 +2079,19 @@ mod tests {
     Ok(())
   }
 
-  #[op2]
+  #[op2(async)]
   async fn op_async_number(x: u32) -> u32 {
     x
   }
 
-  #[op2]
+  #[op2(async)]
   async fn op_async_add(x: u32, y: u32) -> u32 {
     x.wrapping_add(y)
   }
 
   // Note: #[smi] parameters are signed in JS regardless of the sign in Rust. Overflow and underflow
   // of valid ranges result in automatic wrapping.
-  #[op2]
+  #[op2(async)]
   #[smi]
   async fn op_async_add_smi(#[smi] x: u32, #[smi] y: u32) -> u32 {
     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2153,12 +2128,12 @@ mod tests {
     Ok(())
   }
 
-  #[op2]
+  #[op2(async)]
   async fn op_async_sleep() {
     tokio::time::sleep(Duration::from_millis(500)).await
   }
 
-  #[op2]
+  #[op2(async)]
   fn op_async_sleep_impl() -> impl Future<Output = ()> {
     tokio::time::sleep(Duration::from_millis(500))
   }
@@ -2171,15 +2146,15 @@ mod tests {
     Ok(())
   }
 
-  #[op2]
-  pub async fn op_async_sleep_error() -> Result<(), JsErrorBox> {
+  #[op2(async)]
+  pub async fn op_async_sleep_error() -> Result<(), Error> {
     tokio::time::sleep(Duration::from_millis(500)).await;
-    Err(JsErrorBox::generic("whoops"))
+    bail!("whoops")
   }
 
   #[tokio::test]
-  pub async fn test_op_async_sleep_error()
-  -> Result<(), Box<dyn std::error::Error>> {
+  pub async fn test_op_async_sleep_error(
+  ) -> Result<(), Box<dyn std::error::Error>> {
     run_async_test(
       5,
       "op_async_sleep_error",
@@ -2190,13 +2165,13 @@ mod tests {
   }
 
   #[op2(async(deferred), fast)]
-  pub async fn op_async_deferred_success() -> Result<u32, JsErrorBox> {
+  pub async fn op_async_deferred_success() -> Result<u32, Error> {
     Ok(42)
   }
 
   #[op2(async(deferred), fast)]
-  pub async fn op_async_deferred_error() -> Result<(), JsErrorBox> {
-    Err(JsErrorBox::generic("whoops"))
+  pub async fn op_async_deferred_error() -> Result<(), Error> {
+    bail!("whoops")
   }
 
   #[tokio::test]
@@ -2209,22 +2184,22 @@ mod tests {
     )
     .await?;
     run_async_test(
-      JIT_SLOW_ITERATIONS,
+       JIT_SLOW_ITERATIONS,
       "op_async_deferred_error",
       "try { await op_async_deferred_error(); assert(false) } catch (e) {{ assertErrorContains(e, 'whoops') }}",
     )
-      .await?;
+    .await?;
     Ok(())
   }
 
   #[op2(async(lazy), fast)]
-  pub async fn op_async_lazy_success() -> Result<u32, JsErrorBox> {
+  pub async fn op_async_lazy_success() -> Result<u32, Error> {
     Ok(42)
   }
 
   #[op2(async(lazy), fast)]
-  pub async fn op_async_lazy_error() -> Result<(), JsErrorBox> {
-    Err(JsErrorBox::generic("whoops"))
+  pub async fn op_async_lazy_error() -> Result<(), Error> {
+    bail!("whoops")
   }
 
   #[tokio::test]
@@ -2236,38 +2211,38 @@ mod tests {
     )
     .await?;
     run_async_test(
-      JIT_SLOW_ITERATIONS,
+       JIT_SLOW_ITERATIONS,
       "op_async_lazy_error",
       "try { await op_async_lazy_error(); assert(false) } catch (e) {{ assertErrorContains(e, 'whoops') }}",
     )
-      .await?;
+    .await?;
     Ok(())
   }
 
   /// Test exits from the three possible routes -- before future, future immediate,
   /// future polled failed, future polled success.
-  #[op2]
+  #[op2(async)]
   pub fn op_async_result_impl(
     mode: u8,
-  ) -> Result<impl Future<Output = Result<(), JsErrorBox>>, JsErrorBox> {
+  ) -> Result<impl Future<Output = Result<(), Error>>, Error> {
     if mode == 0 {
-      return Err(JsErrorBox::generic("early exit"));
+      return Err(generic_error("early exit"));
     }
     Ok(async move {
       if mode == 1 {
-        return Err(JsErrorBox::generic("early async exit"));
+        return Err(generic_error("early async exit"));
       }
       tokio::time::sleep(Duration::from_millis(500)).await;
       if mode == 2 {
-        return Err(JsErrorBox::generic("late async exit"));
+        return Err(generic_error("late async exit"));
       }
       Ok(())
     })
   }
 
   #[tokio::test]
-  pub async fn test_op_async_result_impl()
-  -> Result<(), Box<dyn std::error::Error>> {
+  pub async fn test_op_async_result_impl(
+  ) -> Result<(), Box<dyn std::error::Error>> {
     for (n, msg) in [
       (0, "early exit"),
       (1, "early async exit"),
@@ -2278,14 +2253,14 @@ mod tests {
         "op_async_result_impl",
         &format!("try {{ await op_async_result_impl({n}); assert(false) }} catch (e) {{ assertErrorContains(e, '{msg}') }}"),
       )
-        .await?;
+      .await?;
     }
     run_async_test(5, "op_async_result_impl", "await op_async_result_impl(3);")
       .await?;
     Ok(())
   }
 
-  #[op2]
+  #[op2(async)]
   pub async fn op_async_state_rc(
     state: Rc<RefCell<OpState>>,
     value: u32,
@@ -2305,23 +2280,22 @@ mod tests {
     Ok(())
   }
 
-  #[op2]
+  #[op2(async)]
   #[buffer]
   async fn op_async_buffer(#[buffer] input: JsBuffer) -> JsBuffer {
     input
   }
 
-  #[op2]
-  async fn op_async_buffer_vec(#[buffer] input: JsBuffer) -> Uint8Array {
+  #[op2(async)]
+  #[buffer]
+  async fn op_async_buffer_vec(#[buffer] input: JsBuffer) -> Vec<u8> {
     let mut output = input.to_vec();
     output.reverse();
-    output.into()
+    output
   }
 
-  #[op2]
-  fn op_async_buffer_impl(
-    #[buffer] input: &[u8],
-  ) -> impl Future<Output = u32> + use<> {
+  #[op2(async)]
+  fn op_async_buffer_impl(#[buffer] input: &[u8]) -> impl Future<Output = u32> {
     let l = input.len();
     async move { l as _ }
   }
@@ -2334,13 +2308,13 @@ mod tests {
       "op_async_buffer",
       "let output = await op_async_buffer(new Uint8Array([1,2,3])); assert(output.length == 3); assert(output[0] == 1);",
     )
-      .await?;
+    .await?;
     run_async_test(
       2,
       "op_async_buffer_vec",
       "let output = await op_async_buffer_vec(new Uint8Array([3,2,1])); assert(output.length == 3); assert(output[0] == 1);",
     )
-      .await?;
+    .await?;
     run_async_test(
       2,
       "op_async_buffer_impl",
@@ -2350,7 +2324,7 @@ mod tests {
     Ok(())
   }
 
-  #[op2]
+  #[op2(async)]
   async fn op_async_external(
     input: *const std::ffi::c_void,
   ) -> *const std::ffi::c_void {
@@ -2370,18 +2344,18 @@ mod tests {
     Ok(())
   }
 
-  #[op2]
+  #[op2(async)]
   #[serde]
   pub async fn op_async_serde_option_v8(
     #[serde] mut serde: Serde,
-  ) -> Result<Option<Serde>, JsErrorBox> {
+  ) -> Result<Option<Serde>, AnyError> {
     serde.s += "!";
     Ok(Some(serde))
   }
 
   #[tokio::test]
-  pub async fn test_op_async_serde_option_v8()
-  -> Result<(), Box<dyn std::error::Error>> {
+  pub async fn test_op_async_serde_option_v8(
+  ) -> Result<(), Box<dyn std::error::Error>> {
     run_async_test(
       2,
       "op_async_serde_option_v8",
@@ -2392,7 +2366,8 @@ mod tests {
   }
 
   #[op2]
-  pub fn op_smi_to_from_v8(value: Smi<i32>) -> Smi<i32> {
+  #[to_v8]
+  pub fn op_smi_to_from_v8(#[from_v8] value: Smi<i32>) -> Smi<i32> {
     value
   }
 
@@ -2411,13 +2386,14 @@ mod tests {
   }
 
   #[op2]
-  pub fn op_number_to_from_v8(value: Number<f64>) -> Number<f64> {
+  #[to_v8]
+  pub fn op_number_to_from_v8(#[from_v8] value: Number<f64>) -> Number<f64> {
     value
   }
 
   #[tokio::test]
-  pub async fn test_op_number_to_from_v8()
-  -> Result<(), Box<dyn std::error::Error>> {
+  pub async fn test_op_number_to_from_v8(
+  ) -> Result<(), Box<dyn std::error::Error>> {
     run_test2(
       JIT_ITERATIONS,
       "op_number_to_from_v8",
@@ -2449,19 +2425,19 @@ mod tests {
   impl<'a> ToV8<'a> for Bool {
     type Error = std::convert::Infallible;
 
-    fn to_v8<'i>(
+    fn to_v8(
       self,
-      scope: &mut v8::PinScope<'a, 'i>,
+      scope: &mut v8::HandleScope<'a>,
     ) -> Result<v8::Local<'a, v8::Value>, Self::Error> {
       self.0.to_v8(scope)
     }
   }
 
   impl<'a> FromV8<'a> for Bool {
-    type Error = crate::error::DataError;
+    type Error = std::convert::Infallible;
 
-    fn from_v8<'i>(
-      scope: &mut v8::PinScope<'a, 'i>,
+    fn from_v8(
+      scope: &mut v8::HandleScope<'a>,
       value: v8::Local<'a, v8::Value>,
     ) -> Result<Self, Self::Error> {
       bool::from_v8(scope, value).map(Bool)
@@ -2469,13 +2445,14 @@ mod tests {
   }
 
   #[op2]
-  fn op_bool_to_from_v8(#[scoped] value: Bool) -> Bool {
+  #[to_v8]
+  fn op_bool_to_from_v8(#[from_v8] value: Bool) -> Bool {
     value
   }
 
   #[tokio::test]
-  pub async fn test_op_bool_to_from_v8()
-  -> Result<(), Box<dyn std::error::Error>> {
+  pub async fn test_op_bool_to_from_v8(
+  ) -> Result<(), Box<dyn std::error::Error>> {
     run_test2(
       JIT_ITERATIONS,
       "op_bool_to_from_v8",
@@ -2484,77 +2461,6 @@ mod tests {
           assert(op_bool_to_from_v8(v) == v);
         }",
     )?;
-    Ok(())
-  }
-
-  #[tokio::test]
-  pub async fn test_op_bool_to_from_v8_error()
-  -> Result<(), Box<dyn std::error::Error>> {
-    let err = run_test2(
-      JIT_ITERATIONS,
-      "op_bool_to_from_v8",
-      r#"
-      op_bool_to_from_v8("true");
-      "#,
-    )
-    .unwrap_err();
-    assert_eq!(
-      err.to_string(),
-      "TypeError: expected type `v8::data::Boolean`, got `v8::data::Value`\n    at <anonymous>:4:7"
-    );
-    Ok(())
-  }
-
-  macro_rules! op_create_buf {
-    ($size:ident) => {
-      paste::paste! {
-        #[op2]
-        #[buffer]
-        fn [< op_create_buf_ $size >] () -> Vec<$size> {
-          vec![1 as _, 2 as _, 3 as _, 4 as _]
-        }
-      }
-    };
-  }
-  op_create_buf!(u8);
-  op_create_buf!(u16);
-  op_create_buf!(u32);
-  op_create_buf!(u64);
-  op_create_buf!(i8);
-  op_create_buf!(i16);
-  op_create_buf!(i32);
-  op_create_buf!(i64);
-  op_create_buf!(f32);
-  op_create_buf!(f64);
-
-  #[test]
-  fn return_buffers() -> Result<(), Box<dyn std::error::Error>> {
-    fn test(size: &str) -> Result<(), Box<dyn std::error::Error>> {
-      run_test2(
-        1,
-        &format!("op_create_buf_{size}"),
-        &format!(
-          r"
-        let buf = op_create_buf_{size}();
-        assert(Number(buf[0]) === 1);
-        assert(Number(buf[1]) === 2);
-        assert(Number(buf[2]) === 3);
-        assert(Number(buf[3]) === 4);
-        "
-        ),
-      )?;
-      Ok(())
-    }
-    test("u8")?;
-    test("u16")?;
-    test("u32")?;
-    test("u64")?;
-    test("i8")?;
-    test("i16")?;
-    test("i32")?;
-    test("i64")?;
-    test("f32")?;
-    test("f64")?;
     Ok(())
   }
 }

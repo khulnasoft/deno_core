@@ -1,7 +1,5 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 use std::alloc::Layout;
-use std::mem::offset_of;
 use std::ptr::NonNull;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -34,7 +32,7 @@ pub struct ArenaArc<T> {
 
 impl<T> ArenaArc<T> {
   /// Offset of the `ptr` field within the `ArenaArc` struct.
-  const PTR_OFFSET: usize = offset_of!(ArenaArc<T>, ptr);
+  const PTR_OFFSET: usize = memoffset::offset_of!(ArenaArc<T>, ptr);
 
   /// Converts a raw pointer to the data into a `NonNull` pointer to `ArenaArcData`.
   ///
@@ -44,7 +42,7 @@ impl<T> ArenaArc<T> {
   /// Improper usage may result in undefined behavior.
   #[inline(always)]
   unsafe fn data_from_ptr(ptr: NonNull<T>) -> NonNull<ArenaArcData<T>> {
-    unsafe { ptr_byte_sub(ptr, Self::PTR_OFFSET) }
+    ptr_byte_sub(ptr, Self::PTR_OFFSET)
   }
 
   /// Converts a `NonNull` pointer to `ArenaArcData` into a raw pointer to the data.
@@ -55,7 +53,7 @@ impl<T> ArenaArc<T> {
   /// Improper usage may result in undefined behavior.
   #[inline(always)]
   unsafe fn ptr_from_data(ptr: NonNull<ArenaArcData<T>>) -> NonNull<T> {
-    unsafe { ptr_byte_add(ptr, Self::PTR_OFFSET) }
+    ptr_byte_add(ptr, Self::PTR_OFFSET)
   }
 
   /// Consumes the `ArenaArc`, forgetting it, and returns a raw pointer to the contained data.
@@ -93,13 +91,11 @@ impl<T> ArenaArc<T> {
   /// object. Misuse may lead to undefined behavior, memory unsafety, or data corruption.
   #[inline(always)]
   pub unsafe fn from_raw(ptr: NonNull<T>) -> ArenaArc<T> {
-    unsafe {
-      let ptr = Self::data_from_ptr(ptr);
+    let ptr = Self::data_from_ptr(ptr);
 
-      #[cfg(debug_assertions)]
-      debug_assert_eq!(ptr.as_ref().signature, SIGNATURE);
-      ArenaArc { ptr }
-    }
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(ptr.as_ref().signature, SIGNATURE);
+    ArenaArc { ptr }
   }
 
   /// Clones an `ArenaArc` reference from a raw pointer and increments its reference count.
@@ -115,12 +111,10 @@ impl<T> ArenaArc<T> {
   /// to memory unsafety or data corruption.
   #[inline(always)]
   pub unsafe fn clone_from_raw(ptr: NonNull<T>) -> ArenaArc<T> {
-    unsafe {
-      let ptr = Self::data_from_ptr(ptr);
-      let this = ptr.as_ref();
-      this.ref_count.fetch_add(1, Ordering::Relaxed);
-      ArenaArc { ptr }
-    }
+    let ptr = Self::data_from_ptr(ptr);
+    let this = ptr.as_ref();
+    this.ref_count.fetch_add(1, Ordering::Relaxed);
+    ArenaArc { ptr }
   }
 
   /// Increments the reference count associated with the raw pointer to an `ArenaArc`-managed data.
@@ -137,10 +131,8 @@ impl<T> ArenaArc<T> {
   /// Use with caution and ensure proper handling of associated data.
   #[inline(always)]
   pub unsafe fn clone_raw_from_raw(ptr: NonNull<T>) {
-    unsafe {
-      let this = Self::data_from_ptr(ptr).as_ref();
-      this.ref_count.fetch_add(1, Ordering::Relaxed);
-    }
+    let this = Self::data_from_ptr(ptr).as_ref();
+    this.ref_count.fetch_add(1, Ordering::Relaxed);
   }
 
   /// Drops the `ArenaArc` reference pointed to by the raw pointer.
@@ -154,12 +146,10 @@ impl<T> ArenaArc<T> {
   /// to memory unsafety or data corruption.
   #[inline(always)]
   pub unsafe fn drop_from_raw(ptr: NonNull<T>) {
-    unsafe {
-      let ptr = Self::data_from_ptr(ptr);
-      let this = ptr.as_ref();
-      if this.ref_count.fetch_sub(1, Ordering::Relaxed) == 0 {
-        ArenaSharedAtomic::delete(ptr);
-      }
+    let ptr = Self::data_from_ptr(ptr);
+    let this = ptr.as_ref();
+    if this.ref_count.fetch_sub(1, Ordering::Relaxed) == 0 {
+      ArenaSharedAtomic::delete(ptr);
     }
   }
 }
@@ -279,49 +269,38 @@ impl<T> ArenaSharedAtomic<T> {
   unsafe fn lock<'s>(
     arena: NonNull<ArenaSharedAtomicData<T>>,
   ) -> &'s mut ArenaSharedAtomicDataProtected<T> {
-    unsafe {
-      let mutex = &*std::ptr::addr_of!((*arena.as_ptr()).mutex);
-      while !mutex.try_lock() {
-        std::thread::yield_now();
-      }
-      &mut *std::ptr::addr_of_mut!((*arena.as_ptr()).protected)
+    let mutex = &*std::ptr::addr_of!((*arena.as_ptr()).mutex);
+    while !mutex.try_lock() {
+      std::thread::yield_now();
     }
+    &mut *std::ptr::addr_of_mut!((*arena.as_ptr()).protected)
   }
 
   #[inline(always)]
   unsafe fn unlock(arena: NonNull<ArenaSharedAtomicData<T>>) {
-    unsafe {
-      let mutex = &*std::ptr::addr_of!((*arena.as_ptr()).mutex);
-      mutex.unlock()
-    }
+    let mutex = &*std::ptr::addr_of!((*arena.as_ptr()).mutex);
+    mutex.unlock()
   }
 
   #[cold]
   #[inline(never)]
   unsafe fn drop_data(arena: NonNull<ArenaSharedAtomicData<T>>) {
-    unsafe {
-      let arena = arena.as_ptr();
-      std::ptr::drop_in_place(arena);
-      std::alloc::dealloc(
-        arena as _,
-        Layout::new::<ArenaSharedAtomicData<T>>(),
-      );
-    }
+    let arena = arena.as_ptr();
+    std::ptr::drop_in_place(arena);
+    std::alloc::dealloc(arena as _, Layout::new::<ArenaSharedAtomicData<T>>());
   }
 
   #[inline(always)]
   unsafe fn delete(data: NonNull<ArenaArcData<T>>) {
-    unsafe {
-      let ptr = (*data.as_ptr()).arena_data;
-      // We cannot materialize a reference to arena_data until we have the lock
-      let this = Self::lock(ptr);
-      this.raw_arena.recycle(data);
-      if this.ref_count == 0 {
-        Self::drop_data(ptr);
-      } else {
-        this.ref_count -= 1;
-        Self::unlock(ptr);
-      }
+    let ptr = (*data.as_ptr()).arena_data;
+    // We cannot materialize a reference to arena_data until we have the lock
+    let this = Self::lock(ptr);
+    this.raw_arena.recycle(data);
+    if this.ref_count == 0 {
+      Self::drop_data(ptr);
+    } else {
+      this.ref_count -= 1;
+      Self::unlock(ptr);
     }
   }
 
@@ -429,13 +408,11 @@ impl<T> ArenaSharedAtomic<T> {
   pub unsafe fn reserve_space(
     &self,
   ) -> Option<ArenaSharedAtomicReservation<T>> {
-    unsafe {
-      let this = Self::lock(self.ptr);
-      let ptr = this.raw_arena.allocate_if_space()?;
-      this.ref_count += 1;
-      Self::unlock(self.ptr);
-      Some(ArenaSharedAtomicReservation(ptr))
-    }
+    let this = Self::lock(self.ptr);
+    let ptr = this.raw_arena.allocate_if_space()?;
+    this.ref_count += 1;
+    Self::unlock(self.ptr);
+    Some(ArenaSharedAtomicReservation(ptr))
   }
 
   /// Forget a reservation.
@@ -448,14 +425,12 @@ impl<T> ArenaSharedAtomic<T> {
     &self,
     reservation: ArenaSharedAtomicReservation<T>,
   ) {
-    unsafe {
-      let ptr = reservation.0;
-      std::mem::forget(reservation);
-      let this = Self::lock(self.ptr);
-      this.ref_count -= 1;
-      this.raw_arena.recycle_without_drop(ptr);
-      Self::unlock(self.ptr);
-    }
+    let ptr = reservation.0;
+    std::mem::forget(reservation);
+    let this = Self::lock(self.ptr);
+    this.ref_count -= 1;
+    this.raw_arena.recycle_without_drop(ptr);
+    Self::unlock(self.ptr);
   }
 
   /// Complete a reservation.
@@ -470,24 +445,22 @@ impl<T> ArenaSharedAtomic<T> {
     reservation: ArenaSharedAtomicReservation<T>,
     data: T,
   ) -> ArenaArc<T> {
-    unsafe {
-      let ptr = reservation.0;
-      std::mem::forget(reservation);
-      let ptr = {
-        std::ptr::write(
-          ptr.as_ptr(),
-          ArenaArcData {
-            #[cfg(debug_assertions)]
-            signature: SIGNATURE,
-            arena_data: self.ptr,
-            ref_count: AtomicUsize::default(),
-            data,
-          },
-        );
-        ptr
-      };
-      ArenaArc { ptr }
-    }
+    let ptr = reservation.0;
+    std::mem::forget(reservation);
+    let ptr = {
+      std::ptr::write(
+        ptr.as_ptr(),
+        ArenaArcData {
+          #[cfg(debug_assertions)]
+          signature: SIGNATURE,
+          arena_data: self.ptr,
+          ref_count: AtomicUsize::default(),
+          data,
+        },
+      );
+      ptr
+    };
+    ArenaArc { ptr }
   }
 }
 

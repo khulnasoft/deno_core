@@ -1,25 +1,21 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 use anyhow::bail;
-use deno_core::JsRuntime;
-use deno_core::OpState;
-use deno_core::PollEventLoopOptions;
+use anyhow::Error;
 use deno_core::op2;
 use deno_core::url::Url;
 use deno_core::v8;
+use deno_core::JsRuntime;
+use deno_core::PollEventLoopOptions;
 use pretty_assertions::assert_eq;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::OnceLock;
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 
+use super::create_runtime;
+use super::run_async;
 use super::Output;
 use super::TestData;
-use super::create_runtime_from_snapshot;
-use super::run_async;
-use super::snapshot;
 
 deno_core::extension!(
   checkin_testing,
@@ -43,68 +39,49 @@ pub struct TestFunctions {
 
 #[op2]
 pub fn op_test_register(
-  op_state: &mut OpState,
+  #[state] tests: &mut TestFunctions,
   #[string] name: String,
-  #[scoped] f: v8::Global<v8::Function>,
+  #[global] f: v8::Global<v8::Function>,
 ) {
-  op_state
-    .borrow_mut::<TestFunctions>()
-    .functions
-    .push((name, f));
-}
-
-fn create_runtime() -> JsRuntime {
-  static SNAPSHOT: OnceLock<Box<[u8]>> = OnceLock::new();
-
-  let snapshot = SNAPSHOT.get_or_init(snapshot::create_snapshot);
-
-  create_runtime_from_snapshot(
-    snapshot,
-    false,
-    None,
-    vec![checkin_testing::init()],
-  )
-  .0
+  tests.functions.push((name, f));
 }
 
 /// Run a integration test within the `checkin` runtime. This executes a single file, imports and all,
 /// and compares its output with the `.out` file in the same directory.
 pub fn run_integration_test(test: &str) {
-  let runtime = create_runtime();
+  let (runtime, _) =
+    create_runtime(None, vec![checkin_testing::init_ops_and_esm()]);
   run_async(run_integration_test_task(runtime, test.to_owned()));
 }
 
 async fn run_integration_test_task(
   mut runtime: JsRuntime,
   test: String,
-) -> Result<(), anyhow::Error> {
+) -> Result<(), Error> {
   let test_dir = get_test_dir(&["integration", &test]);
   let url = get_test_url(&test_dir, &test)?;
-  runtime
-    .op_state()
-    .borrow_mut()
-    .put(deno_core::error::InitialCwd(Arc::new(Url::parse(
-      "test:///",
-    )?)));
-  let maybe_error = match runtime.load_main_es_module(&url).await {
-    Err(err) => Some(err),
-    Ok(module) => {
-      let f = runtime.mod_evaluate(module);
-      match runtime
-        .run_event_loop(PollEventLoopOptions::default())
-        .await
-      {
-        Err(err) => Some(err),
-        _ => f.await.err(),
-      }
-    }
-  };
-  if let Some(err) = maybe_error {
+  let module = runtime.load_main_es_module(&url).await?;
+  let f = runtime.mod_evaluate(module);
+  let mut actual_output = String::new();
+  if let Err(e) = runtime
+    .run_event_loop(PollEventLoopOptions::default())
+    .await
+  {
     let state = runtime.op_state().clone();
     let state = state.borrow();
     let output: &Output = state.borrow();
-    for line in err.to_string().split('\n') {
+    for line in e.to_string().split('\n') {
       output.line(format!("[ERR] {line}"));
+    }
+  } else {
+    // Only await the module if we didn't fail
+    if let Err(e) = f.await {
+      let state = runtime.op_state().clone();
+      let state = state.borrow();
+      let output: &Output = state.borrow();
+      for line in e.to_string().split('\n') {
+        output.line(format!("[ERR] {line}"));
+      }
     }
   }
   let mut lines = runtime.op_state().borrow_mut().take::<Output>().take();
@@ -114,7 +91,7 @@ async fn run_integration_test_task(
     .await?
     .read_to_string(&mut expected_output)
     .await?;
-  let actual_output = lines.join("\n");
+  actual_output += &lines.join("\n");
   assert_eq!(actual_output, expected_output);
   Ok(())
 }
@@ -122,22 +99,17 @@ async fn run_integration_test_task(
 /// Run a unit test within the `checkin` runtime. This loads a file which registers a number of tests,
 /// then each test is run individually and failures are printed.
 pub fn run_unit_test(test: &str) {
-  let runtime = create_runtime();
+  let (runtime, _) =
+    create_runtime(None, vec![checkin_testing::init_ops_and_esm()]);
   run_async(run_unit_test_task(runtime, test.to_owned()));
 }
 
 async fn run_unit_test_task(
   mut runtime: JsRuntime,
   test: String,
-) -> Result<(), anyhow::Error> {
+) -> Result<(), Error> {
   let test_dir = get_test_dir(&["unit"]);
   let url = get_test_url(&test_dir, &test)?;
-  runtime
-    .op_state()
-    .borrow_mut()
-    .put(deno_core::error::InitialCwd(Arc::new(Url::parse(
-      "test:///",
-    )?)));
   let module = runtime.load_main_es_module(&url).await?;
   let f = runtime.mod_evaluate(module);
   runtime
@@ -172,7 +144,7 @@ fn get_test_dir(dirs: &[&str]) -> PathBuf {
   test_dir.to_owned()
 }
 
-fn get_test_url(test_dir: &Path, test: &str) -> Result<Url, anyhow::Error> {
+fn get_test_url(test_dir: &Path, test: &str) -> Result<Url, Error> {
   let mut path = None;
   for extension in ["ts", "js", "nocompile"] {
     let test_path = test_dir.join(format!("{test}.{extension}"));

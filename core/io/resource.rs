@@ -1,4 +1,4 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 
 // Think of Resources as File Descriptors. They are integers that are allocated
 // by the privileged side of Deno which refer to various rust objects that need
@@ -6,17 +6,17 @@
 // resources. Resources may or may not correspond to a real operating system
 // file descriptor (hence the different name).
 
-use crate::ResourceHandle;
-use crate::ResourceHandleFd;
+use crate::error::not_supported;
 use crate::io::AsyncResult;
 use crate::io::BufMutView;
 use crate::io::BufView;
 use crate::io::WriteOutcome;
-use deno_error::JsErrorBox;
-use deno_error::JsErrorClass;
+use crate::ResourceHandle;
+use crate::ResourceHandleFd;
+use anyhow::Error;
+use std::any::type_name;
 use std::any::Any;
 use std::any::TypeId;
-use std::any::type_name;
 use std::borrow::Cow;
 use std::rc::Rc;
 
@@ -70,7 +70,7 @@ pub trait Resource: Any + 'static {
   /// to JavaScript code through `op_resources`. The default implementation
   /// returns the Rust type name, but specific resource types may override this
   /// trait method.
-  fn name(&self) -> Cow<'_, str> {
+  fn name(&self) -> Cow<str> {
     type_name::<Self>().into()
   }
 
@@ -85,7 +85,7 @@ pub trait Resource: Any + 'static {
   /// implement `read_byob()`.
   fn read(self: Rc<Self>, limit: usize) -> AsyncResult<BufView> {
     _ = limit;
-    Box::pin(std::future::ready(Err(JsErrorBox::not_supported())))
+    Box::pin(futures::future::err(not_supported()))
   }
 
   /// Read a single chunk of data from the resource into the provided `BufMutView`.
@@ -110,8 +110,8 @@ pub trait Resource: Any + 'static {
   }
 
   /// Write an error state to this resource, if the resource supports it.
-  fn write_error(self: Rc<Self>, _error: &dyn JsErrorClass) -> AsyncResult<()> {
-    Box::pin(std::future::ready(Err(JsErrorBox::not_supported())))
+  fn write_error(self: Rc<Self>, _error: Error) -> AsyncResult<()> {
+    Box::pin(futures::future::err(not_supported()))
   }
 
   /// Write a single chunk of data to the resource. The operation may not be
@@ -123,7 +123,7 @@ pub trait Resource: Any + 'static {
   /// with a "not supported" error.
   fn write(self: Rc<Self>, buf: BufView) -> AsyncResult<WriteOutcome> {
     _ = buf;
-    Box::pin(std::future::ready(Err(JsErrorBox::not_supported())))
+    Box::pin(futures::future::err(not_supported()))
   }
 
   /// Write an entire chunk of data to the resource. Unlike `write()`, this will
@@ -155,18 +155,15 @@ pub trait Resource: Any + 'static {
   }
 
   /// The same as [`read_byob()`][Resource::read_byob], but synchronous.
-  fn read_byob_sync(
-    self: Rc<Self>,
-    data: &mut [u8],
-  ) -> Result<usize, JsErrorBox> {
+  fn read_byob_sync(self: Rc<Self>, data: &mut [u8]) -> Result<usize, Error> {
     _ = data;
-    Err(JsErrorBox::not_supported())
+    Err(not_supported())
   }
 
   /// The same as [`write()`][Resource::write], but synchronous.
-  fn write_sync(self: Rc<Self>, data: &[u8]) -> Result<usize, JsErrorBox> {
+  fn write_sync(self: Rc<Self>, data: &[u8]) -> Result<usize, Error> {
     _ = data;
-    Err(JsErrorBox::not_supported())
+    Err(not_supported())
   }
 
   /// The shutdown method can be used to asynchronously close the resource. It
@@ -175,7 +172,7 @@ pub trait Resource: Any + 'static {
   /// If this method is not implemented, the default implementation will error
   /// with a "not supported" error.
   fn shutdown(self: Rc<Self>) -> AsyncResult<()> {
-    Box::pin(std::future::ready(Err(JsErrorBox::not_supported())))
+    Box::pin(futures::future::err(not_supported()))
   }
 
   /// Resources may implement the `close()` trait method if they need to do
@@ -199,12 +196,6 @@ pub trait Resource: Any + 'static {
 
   fn size_hint(&self) -> (u64, Option<u64>) {
     (0, None)
-  }
-
-  fn transfer(
-    self: Rc<Self>,
-  ) -> Result<Box<dyn TransferredResource>, JsErrorBox> {
-    Err(JsErrorBox::not_supported())
   }
 }
 
@@ -237,7 +228,7 @@ macro_rules! impl_readable_byob {
     ) -> AsyncResult<$crate::BufView> {
       ::std::boxed::Box::pin(async move {
         let mut vec = ::std::vec![0; limit];
-        let nread = self.read(&mut vec).await.map_err(::deno_error::JsErrorBox::from_err)?;
+        let nread = self.read(&mut vec).await?;
         if nread != vec.len() {
           vec.truncate(nread);
         }
@@ -251,7 +242,7 @@ macro_rules! impl_readable_byob {
       mut buf: $crate::BufMutView,
     ) -> AsyncResult<(::core::primitive::usize, $crate::BufMutView)> {
       ::std::boxed::Box::pin(async move {
-        let nread = self.read(buf.as_mut()).await.map_err(::deno_error::JsErrorBox::from_err)?;
+        let nread = self.read(buf.as_mut()).await?;
         ::std::result::Result::Ok((nread, buf))
       })
     }
@@ -266,10 +257,7 @@ macro_rules! impl_writable {
       view: $crate::BufView,
     ) -> $crate::AsyncResult<$crate::WriteOutcome> {
       ::std::boxed::Box::pin(async move {
-        let nwritten = self
-          .write(&view)
-          .await
-          .map_err(::deno_error::JsErrorBox::from_err)?;
+        let nwritten = self.write(&view).await?;
         ::std::result::Result::Ok($crate::WriteOutcome::Partial {
           nwritten,
           view,
@@ -283,10 +271,7 @@ macro_rules! impl_writable {
       view: $crate::BufView,
     ) -> $crate::AsyncResult<()> {
       ::std::boxed::Box::pin(async move {
-        self
-          .write_all(&view)
-          .await
-          .map_err(::deno_error::JsErrorBox::from_err)?;
+        self.write_all(&view).await?;
         ::std::result::Result::Ok(())
       })
     }
@@ -299,9 +284,3 @@ macro_rules! impl_writable {
     $crate::impl_writable!(__write_all);
   };
 }
-
-pub trait TransferredResource: Send {
-  fn receive(self: Box<Self>) -> Rc<dyn Resource>;
-}
-
-impl dyn TransferredResource {}

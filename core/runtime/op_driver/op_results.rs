@@ -1,33 +1,33 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
-use std::marker::PhantomData;
-
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 use super::erased_future::TypeErased;
 use super::future_arena::FutureContextMapper;
+use crate::GetErrorClassFn;
 use crate::OpId;
 use crate::PromiseId;
-use deno_error::JsErrorBox;
-use deno_error::JsErrorClass;
+use anyhow::Error;
+use serde::Serialize;
 
 const MAX_RESULT_SIZE: usize = 32;
 
-pub type MappedResult<'s, 'i, C> = Result<
-  <C as OpMappingContextLifetime<'s, 'i>>::Result,
-  <C as OpMappingContextLifetime<'s, 'i>>::Result,
+pub type MappedResult<'s, C> = Result<
+  <C as OpMappingContextLifetime<'s>>::Result,
+  <C as OpMappingContextLifetime<'s>>::Result,
 >;
-pub type UnmappedResult<'s, 'i, C> = Result<
-  <C as OpMappingContextLifetime<'s, 'i>>::Result,
-  <C as OpMappingContextLifetime<'s, 'i>>::MappingError,
+pub type UnmappedResult<'s, C> = Result<
+  <C as OpMappingContextLifetime<'s>>::Result,
+  <C as OpMappingContextLifetime<'s>>::MappingError,
 >;
 
-pub trait OpMappingContextLifetime<'s, 'i> {
-  type Context
-  where
-    'i: 's;
-  type Result;
-  type MappingError;
+pub trait OpMappingContextLifetime<'s> {
+  type Context: 's;
+  type Result: 's;
+  type MappingError: 's;
 
-  fn map_error(context: &mut Self::Context, err: JsErrorBox) -> Self::Result;
+  fn map_error(
+    context: &mut Self::Context,
+    err: Error,
+    get_error_class_fn: GetErrorClassFn,
+  ) -> UnmappedResult<'s, Self>;
   fn map_mapping_error(
     context: &mut Self::Context,
     err: Self::MappingError,
@@ -38,48 +38,46 @@ pub trait OpMappingContextLifetime<'s, 'i> {
 /// control. We add this extra layer of generics because we want to test our drivers
 /// without requiring V8.
 pub trait OpMappingContext:
-  for<'s, 'i> OpMappingContextLifetime<'s, 'i> + 'static
+  for<'s> OpMappingContextLifetime<'s> + 'static
 {
   type MappingFn<R: 'static>: Copy;
 
   fn erase_mapping_fn<R: 'static>(f: Self::MappingFn<R>) -> *const fn();
-  fn unerase_mapping_fn<'s, 'i, R: 'static>(
+  fn unerase_mapping_fn<'s, R: 'static>(
     f: *const fn(),
-    scope: &mut <Self as OpMappingContextLifetime<'s, 'i>>::Context,
+    scope: &mut <Self as OpMappingContextLifetime<'s>>::Context,
     r: R,
-  ) -> UnmappedResult<'s, 'i, Self>;
+  ) -> UnmappedResult<'s, Self>;
 }
 
 #[derive(Default)]
 pub struct V8OpMappingContext {}
 
 pub type V8RetValMapper<R> =
-  for<'r, 'i> fn(
-    &mut v8::PinScope<'r, 'i>,
+  for<'r> fn(
+    &mut v8::HandleScope<'r>,
     R,
   ) -> Result<v8::Local<'r, v8::Value>, serde_v8::Error>;
 
-impl<'s, 'i> OpMappingContextLifetime<'s, 'i> for V8OpMappingContext {
-  type Context
-    = v8::PinScope<'s, 'i>
-  where
-    'i: 's;
+impl<'s> OpMappingContextLifetime<'s> for V8OpMappingContext {
+  type Context = v8::HandleScope<'s>;
   type Result = v8::Local<'s, v8::Value>;
   type MappingError = serde_v8::Error;
 
   #[inline(always)]
   fn map_error(
-    scope: &mut v8::PinScope<'s, 'i>,
-    err: JsErrorBox,
-  ) -> Self::Result {
-    crate::error::to_v8_error(scope, &err)
+    scope: &mut v8::HandleScope<'s>,
+    err: Error,
+    get_error_class_fn: GetErrorClassFn,
+  ) -> UnmappedResult<'s, Self> {
+    serde_v8::to_v8(scope, OpError::new(get_error_class_fn, err))
   }
 
   fn map_mapping_error(
-    scope: &mut v8::PinScope<'s, 'i>,
+    scope: &mut v8::HandleScope<'s>,
     err: Self::MappingError,
   ) -> v8::Local<'s, v8::Value> {
-    crate::error::to_v8_error(scope, &err)
+    serde_v8::to_v8(scope, OpError::new(&|_| "TypeError", err.into())).unwrap()
   }
 }
 
@@ -92,9 +90,9 @@ impl OpMappingContext for V8OpMappingContext {
   }
 
   #[inline(always)]
-  fn unerase_mapping_fn<'s, 'i: 's, R: 'static>(
+  fn unerase_mapping_fn<'s, R: 'static>(
     f: *const fn(),
-    scope: &mut <Self as OpMappingContextLifetime<'s, 'i>>::Context,
+    scope: &mut <Self as OpMappingContextLifetime<'s>>::Context,
     r: R,
   ) -> Result<v8::Local<'s, v8::Value>, serde_v8::Error> {
     let f: Self::MappingFn<R> = unsafe { std::mem::transmute(f) };
@@ -108,14 +106,14 @@ pub struct PendingOp<C: OpMappingContext>(pub PendingOpInfo, pub OpResult<C>);
 
 impl<C: OpMappingContext> PendingOp<C> {
   #[inline(always)]
-  pub fn new<R: 'static, E: JsErrorClass + 'static>(
+  pub fn new<R: 'static, E: Into<Error> + 'static>(
     info: PendingOpInfo,
     rv_map: C::MappingFn<R>,
     result: Result<R, E>,
   ) -> Self {
     match result {
       Ok(r) => PendingOp(info, OpResult::new_value(r, rv_map)),
-      Err(err) => PendingOp(info, OpResult::Err(JsErrorBox::from_err(err))),
+      Err(err) => PendingOp(info, OpResult::Err(err.into())),
     }
   }
 
@@ -151,7 +149,7 @@ impl<C: OpMappingContext, R: 'static, const FALLIBLE: bool> Clone
   }
 }
 
-impl<C: OpMappingContext, R: 'static, E: JsErrorClass + 'static>
+impl<C: OpMappingContext, R: 'static, E: Into<Error> + 'static>
   FutureContextMapper<PendingOp<C>, PendingOpInfo, Result<R, E>>
   for PendingOpMappingInfo<C, R, true>
 {
@@ -177,12 +175,12 @@ impl<C: OpMappingContext, R: 'static>
   }
 }
 
-type MapRawFn<C> = for<'a, 'i> fn(
-  _lifetime: PhantomData<(&'a (), &'i ())>,
-  scope: &mut <C as OpMappingContextLifetime<'a, 'i>>::Context,
+type MapRawFn<C> = for<'a> fn(
+  _lifetime: &'a (),
+  scope: &mut <C as OpMappingContextLifetime<'a>>::Context,
   rv_map: *const fn(),
   value: TypeErased<MAX_RESULT_SIZE>,
-) -> UnmappedResult<'a, 'i, C>;
+) -> UnmappedResult<'a, C>;
 
 #[allow(clippy::type_complexity)]
 pub struct OpValue<C: OpMappingContext> {
@@ -205,10 +203,10 @@ impl<C: OpMappingContext> OpValue<C> {
 }
 
 pub trait ValueLargeFn<C: OpMappingContext> {
-  fn unwrap<'a, 'i>(
+  fn unwrap<'a>(
     self: Box<Self>,
-    ctx: &mut <C as OpMappingContextLifetime<'a, 'i>>::Context,
-  ) -> UnmappedResult<'a, 'i, C>;
+    ctx: &mut <C as OpMappingContextLifetime<'a>>::Context,
+  ) -> UnmappedResult<'a, C>;
 }
 
 struct ValueLarge<C: OpMappingContext, R: 'static> {
@@ -217,17 +215,17 @@ struct ValueLarge<C: OpMappingContext, R: 'static> {
 }
 
 impl<C: OpMappingContext, R> ValueLargeFn<C> for ValueLarge<C, R> {
-  fn unwrap<'a, 'i>(
+  fn unwrap<'a>(
     self: Box<Self>,
-    ctx: &mut <C as OpMappingContextLifetime<'a, 'i>>::Context,
-  ) -> UnmappedResult<'a, 'i, C> {
+    ctx: &mut <C as OpMappingContextLifetime<'a>>::Context,
+  ) -> UnmappedResult<'a, C> {
     C::unerase_mapping_fn(C::erase_mapping_fn(self.rv_map), ctx, self.v)
   }
 }
 
 pub enum OpResult<C: OpMappingContext> {
   /// Errors.
-  Err(JsErrorBox),
+  Err(Error),
   /// For small ops, we include them in an erased type container.
   Value(OpValue<C>),
   /// For ops that return "large" results (> MAX_RESULT_SIZE bytes) we just box a function
@@ -244,25 +242,41 @@ impl<C: OpMappingContext> OpResult<C> {
     }
   }
 
-  pub fn unwrap<'a, 'i>(
+  pub fn unwrap<'a>(
     self,
-    context: &mut <C as OpMappingContextLifetime<'a, 'i>>::Context,
-  ) -> MappedResult<'a, 'i, C> {
+    context: &mut <C as OpMappingContextLifetime<'a>>::Context,
+    get_error_class_fn: GetErrorClassFn,
+  ) -> MappedResult<'a, C> {
     let (success, res) = match self {
-      Self::Err(err) => (false, Ok(C::map_error(context, err))),
-      Self::Value(f) => {
-        (true, (f.map_fn)(PhantomData, context, f.rv_map, f.value))
-      }
+      Self::Err(err) => (false, C::map_error(context, err, get_error_class_fn)),
+      Self::Value(f) => (true, (f.map_fn)(&(), context, f.rv_map, f.value)),
       Self::ValueLarge(f) => (true, f.unwrap(context)),
     };
     match (success, res) {
       (true, Ok(x)) => Ok(x),
       (false, Ok(x)) => Err(x),
-      (_, Err(err)) => {
-        Err(<C as OpMappingContextLifetime<'a, 'i>>::map_mapping_error(
-          context, err,
-        ))
-      }
+      (_, Err(err)) => Err(
+        <C as OpMappingContextLifetime<'a>>::map_mapping_error(context, err),
+      ),
+    }
+  }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpError {
+  #[serde(rename = "$err_class_name")]
+  class_name: &'static str,
+  message: String,
+  code: Option<&'static str>,
+}
+
+impl OpError {
+  pub fn new(get_class: GetErrorClassFn, err: Error) -> Self {
+    Self {
+      class_name: (get_class)(&err),
+      message: format!("{err:#}"),
+      code: crate::error_codes::get_error_code(&err),
     }
   }
 }

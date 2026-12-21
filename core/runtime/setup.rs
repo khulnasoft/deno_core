@@ -1,13 +1,15 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
+
+use crate::V8_WRAPPER_OBJECT_INDEX;
+use crate::V8_WRAPPER_TYPE_INDEX;
 
 use super::bindings;
 use super::snapshot;
 use super::snapshot::V8Snapshot;
-use std::borrow::Cow;
-use std::sync::Mutex;
-use std::sync::Once;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+use std::sync::Once;
 
 fn v8_init(
   v8_platform: Option<v8::SharedRef<v8::Platform>>,
@@ -16,7 +18,7 @@ fn v8_init(
 ) {
   #[cfg(feature = "include_icu_data")]
   {
-    v8::icu::set_common_data_77(deno_core_icudata::ICU_DATA).unwrap();
+    v8::icu::set_common_data_73(deno_core_icudata::ICU_DATA).unwrap();
   }
 
   let base_flags = concat!(
@@ -25,8 +27,6 @@ fn v8_init(
     " --turbo_fast_api_calls",
     " --harmony-temporal",
     " --js-float16array",
-    " --js-explicit-resource-management",
-    " --js-source-phase-imports"
   );
   let snapshot_flags = "--predictable --random-seed=42";
   let expose_natives_flags = "--expose_gc --allow_natives_syntax";
@@ -35,11 +35,10 @@ fn v8_init(
   } else {
     ""
   };
+  #[allow(clippy::useless_format)]
   let flags = match (snapshot, expose_natives) {
-    (false, false) => base_flags.to_string(),
-    (true, false) => {
-      format!("{base_flags} {snapshot_flags} {lazy_flags}")
-    }
+    (false, false) => format!("{base_flags}"),
+    (true, false) => format!("{base_flags} {snapshot_flags} {lazy_flags}"),
     (false, true) => format!("{base_flags} {expose_natives_flags}"),
     (true, true) => {
       format!(
@@ -60,6 +59,8 @@ fn v8_init(
   });
   v8::V8::initialize_platform(v8_platform.clone());
   v8::V8::initialize();
+
+  v8::cppgc::initalize_process(v8_platform);
 }
 
 pub fn init_v8(
@@ -73,10 +74,7 @@ pub fn init_v8(
 
   if DENO_SNAPSHOT_SET.load(Ordering::SeqCst) {
     let current = DENO_SNAPSHOT.load(Ordering::SeqCst);
-    assert_eq!(
-      current, snapshot,
-      "V8 may only be initialized once in either snapshotting or non-snapshotting mode. Either snapshotting or non-snapshotting mode may be used in a single process, not both."
-    );
+    assert_eq!(current, snapshot, "V8 may only be initialized once in either snapshotting or non-snapshotting mode. Either snapshotting or non-snapshotting mode may be used in a single process, not both.");
     DENO_SNAPSHOT_SET.store(true, Ordering::SeqCst);
     DENO_SNAPSHOT.store(snapshot, Ordering::SeqCst);
   }
@@ -84,13 +82,40 @@ pub fn init_v8(
   DENO_INIT.call_once(move || v8_init(v8_platform, snapshot, expose_natives));
 }
 
+fn create_cpp_heap() -> v8::UniqueRef<v8::cppgc::Heap> {
+  v8::cppgc::Heap::create(
+    v8::V8::get_current_platform(),
+    v8::cppgc::HeapCreateParams::default(),
+  )
+}
+
+pub fn create_isolate_ptr() -> *mut v8::OwnedIsolate {
+  let align = std::mem::align_of::<usize>();
+  let layout = std::alloc::Layout::from_size_align(
+    std::mem::size_of::<*mut v8::OwnedIsolate>(),
+    align,
+  )
+  .unwrap();
+  assert!(layout.size() > 0);
+  let isolate_ptr: *mut v8::OwnedIsolate =
+    // SAFETY: we just asserted that layout has non-0 size.
+    unsafe { std::alloc::alloc(layout) as *mut _ };
+  isolate_ptr
+}
+
 pub fn create_isolate(
   will_snapshot: bool,
   maybe_create_params: Option<v8::CreateParams>,
   maybe_startup_snapshot: Option<V8Snapshot>,
-  external_refs: Cow<'static, [v8::ExternalReference]>,
+  external_refs: &'static v8::ExternalReferences,
 ) -> v8::OwnedIsolate {
-  let mut params = maybe_create_params.unwrap_or_default();
+  let mut params = maybe_create_params
+    .unwrap_or_default()
+    .embedder_wrapper_type_info_offsets(
+      V8_WRAPPER_TYPE_INDEX,
+      V8_WRAPPER_OBJECT_INDEX,
+    )
+    .cpp_heap(create_cpp_heap());
   let mut isolate = if will_snapshot {
     snapshot::create_snapshot_creator(
       external_refs,
@@ -98,10 +123,10 @@ pub fn create_isolate(
       params,
     )
   } else {
-    params = params.external_references(external_refs);
+    params = params.external_references(&**external_refs);
     let has_snapshot = maybe_startup_snapshot.is_some();
     if let Some(snapshot) = maybe_startup_snapshot {
-      params = params.snapshot_blob(v8::StartupData::from(snapshot.0));
+      params = params.snapshot_blob(snapshot.0);
     }
     static FIRST_SNAPSHOT_INIT: AtomicBool = AtomicBool::new(false);
     static SNAPSHOW_INIT_MUT: Mutex<()> = Mutex::new(());
@@ -124,17 +149,11 @@ pub fn create_isolate(
 
   isolate.set_capture_stack_trace_for_uncaught_exceptions(true, 10);
   isolate.set_promise_reject_callback(bindings::promise_reject_callback);
-  isolate.set_prepare_stack_trace_callback(
-    crate::error::prepare_stack_trace_callback,
-  );
   isolate.set_host_initialize_import_meta_object_callback(
     bindings::host_initialize_import_meta_object_callback,
   );
   isolate.set_host_import_module_dynamically_callback(
     bindings::host_import_module_dynamically_callback,
-  );
-  isolate.set_host_import_module_with_phase_dynamically_callback(
-    bindings::host_import_module_with_phase_dynamically_callback,
   );
   isolate.set_wasm_async_resolve_promise_callback(
     bindings::wasm_async_resolve_promise_callback,

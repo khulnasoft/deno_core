@@ -1,18 +1,9 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
+use super::bindings;
 use super::exception_state::ExceptionState;
 #[cfg(test)]
 use super::op_driver::OpDriver;
-use crate::_ops::OpMethodDecl;
-use crate::ModuleSourceCode;
-use crate::SourceCodeCacheInfo;
-use crate::cppgc::FunctionTemplateData;
-use crate::error::CoreError;
-use crate::error::CreateCodeCacheError;
-use crate::error::JsError;
-use crate::error::exception_to_err;
 use crate::error::exception_to_err_result;
-use crate::event_loop::EventLoopPhases;
 use crate::module_specifier::ModuleSpecifier;
 use crate::modules::IntoModuleCodeString;
 use crate::modules::IntoModuleName;
@@ -20,14 +11,13 @@ use crate::modules::ModuleCodeString;
 use crate::modules::ModuleId;
 use crate::modules::ModuleMap;
 use crate::modules::ModuleName;
-use crate::modules::script_origin;
 use crate::ops::ExternalOpsTracker;
 use crate::ops::OpCtx;
-use crate::reactor::DefaultReactor;
 use crate::stats::RuntimeActivityTraces;
 use crate::tasks::V8TaskSpawnerFactory;
-use crate::uv_compat::UvLoopInner;
 use crate::web_timeout::WebTimers;
+use crate::GetErrorClassFn;
+use anyhow::Error;
 use futures::stream::StreamExt;
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -36,6 +26,7 @@ use std::hash::BuildHasherDefault;
 use std::hash::Hasher;
 use std::rc::Rc;
 use std::sync::Arc;
+use v8::Handle;
 
 pub const CONTEXT_STATE_SLOT_INDEX: i32 = 1;
 pub const MODULE_MAP_SLOT_INDEX: i32 = 2;
@@ -62,102 +53,51 @@ impl Hasher for IdentityHasher {
 /// We may wish to experiment with alternative drivers in the future.
 pub(crate) type OpDriverImpl = super::op_driver::FuturesUnorderedDriver;
 
-pub(crate) type UnrefedOps =
-  Rc<RefCell<HashSet<i32, BuildHasherDefault<IdentityHasher>>>>;
-
-#[derive(Debug, Default)]
-pub(crate) struct ImmediateInfo {
-  pub count: u32,
-  pub ref_count: u32,
-  pub has_outstanding: bool,
-}
-
 pub struct ContextState {
   pub(crate) task_spawner_factory: Arc<V8TaskSpawnerFactory>,
-  pub(crate) timers: WebTimers<(v8::Global<v8::Function>, u32), DefaultReactor>,
-  // Per-phase JS callbacks (replacing monolithic eventLoopTick)
-  pub(crate) js_resolve_ops_cb: RefCell<Option<v8::Global<v8::Function>>>,
-  pub(crate) js_drain_next_tick_and_macrotasks_cb:
-    RefCell<Option<v8::Global<v8::Function>>>,
-  pub(crate) js_handle_rejections_cb: RefCell<Option<v8::Global<v8::Function>>>,
-  pub(crate) js_set_timer_depth_cb: RefCell<Option<v8::Global<v8::Function>>>,
-  pub(crate) js_report_exception_cb: RefCell<Option<v8::Global<v8::Function>>>,
-  pub(crate) run_immediate_callbacks_cb:
-    RefCell<Option<v8::Global<v8::Function>>>,
-  pub(crate) js_wasm_streaming_cb: RefCell<Option<v8::Global<v8::Function>>>,
-  pub(crate) wasm_instance_fn: RefCell<Option<v8::Global<v8::Function>>>,
-  pub(crate) unrefed_ops: UnrefedOps,
+  pub(crate) timers: WebTimers<(v8::Global<v8::Function>, u32)>,
+  pub(crate) js_event_loop_tick_cb:
+    RefCell<Option<Rc<v8::Global<v8::Function>>>>,
+  pub(crate) js_wasm_streaming_cb:
+    RefCell<Option<Rc<v8::Global<v8::Function>>>>,
+  pub(crate) wasm_instantiate_fn: RefCell<Option<Rc<v8::Global<v8::Function>>>>,
+  pub(crate) unrefed_ops:
+    RefCell<HashSet<i32, BuildHasherDefault<IdentityHasher>>>,
   pub(crate) activity_traces: RuntimeActivityTraces,
   pub(crate) pending_ops: Rc<OpDriverImpl>,
   // We don't explicitly re-read this prop but need the slice to live alongside
   // the context
   pub(crate) op_ctxs: Box<[OpCtx]>,
-  pub(crate) op_method_decls: Vec<OpMethodDecl>,
-  pub(crate) methods_ctx_offset: usize,
-  pub(crate) isolate: Option<v8::UnsafeRawIsolatePtr>,
+  pub(crate) isolate: Option<*mut v8::OwnedIsolate>,
   pub(crate) exception_state: Rc<ExceptionState>,
   pub(crate) has_next_tick_scheduled: Cell<bool>,
-  pub(crate) immediate_info: RefCell<ImmediateInfo>,
+  pub(crate) get_error_class_fn: GetErrorClassFn,
   pub(crate) external_ops_tracker: ExternalOpsTracker,
-  pub(crate) ext_import_meta_proto: RefCell<Option<v8::Global<v8::Object>>>,
-  /// Phase-specific state for the libuv-style event loop.
-  pub(crate) event_loop_phases: RefCell<EventLoopPhases>,
-  /// Pointer to the `UvLoopInner` for the libuv compat layer.
-  /// Set via [`JsRuntime::register_uv_loop`] when a `uv_loop_t` is
-  /// associated with this context.
-  ///
-  /// # Safety
-  /// The pointee is heap-allocated by `uv_loop_init` (boxed) and lives until
-  /// `uv_loop_close` destroys it. The caller of `register_uv_loop` must
-  /// guarantee the `uv_loop_t` outlives this `ContextState`. Both
-  /// `UvLoopInner` and `ContextState` are `!Send` -- all access is on the
-  /// event loop thread.
-  pub(crate) uv_loop_inner: Cell<Option<*const UvLoopInner>>,
-  /// Raw pointer to the `uv_loop_t` handle, used to set `loop_.data`
-  /// to the current `v8::Context` at the start of each event loop tick
-  /// so that libuv-style C callbacks can retrieve the context.
-  ///
-  /// # Safety
-  /// Same lifetime requirements as `uv_loop_inner` above.
-  pub(crate) uv_loop_ptr: Cell<Option<*mut crate::uv_compat::uv_loop_t>>,
 }
 
 impl ContextState {
   pub(crate) fn new(
     op_driver: Rc<OpDriverImpl>,
-    isolate_ptr: v8::UnsafeRawIsolatePtr,
+    isolate_ptr: *mut v8::OwnedIsolate,
+    get_error_class_fn: GetErrorClassFn,
     op_ctxs: Box<[OpCtx]>,
-    op_method_decls: Vec<OpMethodDecl>,
-    methods_ctx_offset: usize,
     external_ops_tracker: ExternalOpsTracker,
-    unrefed_ops: UnrefedOps,
   ) -> Self {
     Self {
       isolate: Some(isolate_ptr),
+      get_error_class_fn,
       exception_state: Default::default(),
       has_next_tick_scheduled: Default::default(),
-      immediate_info: Default::default(),
-      js_resolve_ops_cb: Default::default(),
-      js_drain_next_tick_and_macrotasks_cb: Default::default(),
-      js_handle_rejections_cb: Default::default(),
-      js_set_timer_depth_cb: Default::default(),
-      js_report_exception_cb: Default::default(),
-      run_immediate_callbacks_cb: Default::default(),
+      js_event_loop_tick_cb: Default::default(),
       js_wasm_streaming_cb: Default::default(),
-      wasm_instance_fn: Default::default(),
+      wasm_instantiate_fn: Default::default(),
       activity_traces: Default::default(),
       op_ctxs,
-      op_method_decls,
-      methods_ctx_offset,
       pending_ops: op_driver,
       task_spawner_factory: Default::default(),
       timers: Default::default(),
-      unrefed_ops,
+      unrefed_ops: Default::default(),
       external_ops_tracker,
-      ext_import_meta_proto: Default::default(),
-      event_loop_phases: Default::default(),
-      uv_loop_inner: Cell::new(None),
-      uv_loop_ptr: Cell::new(None),
     }
   }
 }
@@ -197,9 +137,8 @@ pub(crate) struct JsRealm(pub(crate) JsRealmInner);
 #[derive(Clone)]
 pub(crate) struct JsRealmInner {
   pub(crate) context_state: Rc<ContextState>,
-  context: v8::Global<v8::Context>,
+  context: Rc<v8::Global<v8::Context>>,
   pub(crate) module_map: Rc<ModuleMap>,
-  pub(crate) function_templates: Rc<RefCell<FunctionTemplateData>>,
 }
 
 impl JsRealmInner {
@@ -207,13 +146,11 @@ impl JsRealmInner {
     context_state: Rc<ContextState>,
     context: v8::Global<v8::Context>,
     module_map: Rc<ModuleMap>,
-    function_templates: Rc<RefCell<FunctionTemplateData>>,
   ) -> Self {
     Self {
       context_state,
-      context: context.clone(),
+      context: context.into(),
       module_map,
-      function_templates,
     }
   }
 
@@ -232,31 +169,27 @@ impl JsRealmInner {
     self.module_map.clone()
   }
 
+  /// For info on the [`v8::Isolate`] parameter, check [`JsRealm#panics`].
   #[inline(always)]
-  pub(crate) fn function_templates(&self) -> Rc<RefCell<FunctionTemplateData>> {
-    self.function_templates.clone()
+  pub fn handle_scope<'s>(
+    &self,
+    isolate: &'s mut v8::Isolate,
+  ) -> v8::HandleScope<'s> {
+    v8::HandleScope::with_context(isolate, &*self.context)
   }
 
   pub fn destroy(self) {
     let state = self.state();
     let raw_ptr = self.state().isolate.unwrap();
     // SAFETY: We know the isolate outlives the realm
-    let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(raw_ptr) };
-    v8::scope!(let scope, &mut isolate);
+    let isolate = unsafe { raw_ptr.as_mut().unwrap() };
     // These globals will prevent snapshots from completing, take them
     state.exception_state.prepare_to_destroy();
-    std::mem::take(&mut *state.js_resolve_ops_cb.borrow_mut());
-    std::mem::take(
-      &mut *state.js_drain_next_tick_and_macrotasks_cb.borrow_mut(),
-    );
-    std::mem::take(&mut *state.js_handle_rejections_cb.borrow_mut());
-    std::mem::take(&mut *state.js_set_timer_depth_cb.borrow_mut());
-    std::mem::take(&mut *state.js_report_exception_cb.borrow_mut());
-    std::mem::take(&mut *state.run_immediate_callbacks_cb.borrow_mut());
+    std::mem::take(&mut *state.js_event_loop_tick_cb.borrow_mut());
     std::mem::take(&mut *state.js_wasm_streaming_cb.borrow_mut());
 
     {
-      let ctx = self.context().open(scope);
+      let ctx = self.context().open(isolate);
       // SAFETY: Clear all embedder data
       unsafe {
         let ctx_state =
@@ -279,7 +212,7 @@ impl JsRealmInner {
           std::ptr::null_mut(),
         );
       }
-      ctx.clear_all_slots();
+      ctx.clear_all_slots(isolate);
       // Expect that this context is dead (we only check this in debug mode)
       // TODO(bartlomieju): This check fails for some tests, will need to fix this
       // debug_assert_eq!(Rc::strong_count(&module_map), 1, "ModuleMap still in use.");
@@ -292,20 +225,9 @@ impl JsRealmInner {
 }
 
 unsafe fn clone_rc_raw<T>(raw: *const T) -> Rc<T> {
-  unsafe {
-    Rc::increment_strong_count(raw);
-    Rc::from_raw(raw)
-  }
+  Rc::increment_strong_count(raw);
+  Rc::from_raw(raw)
 }
-macro_rules! context_scope {
-  ($scope: ident, $self: expr, $isolate: expr) => {
-    v8::scope!($scope, $isolate);
-    let context = v8::Local::new($scope, $self.context());
-    let $scope = &mut v8::ContextScope::new($scope, context);
-  };
-}
-
-pub(crate) use context_scope;
 
 impl JsRealm {
   pub(crate) fn new(inner: JsRealmInner) -> Self {
@@ -313,7 +235,9 @@ impl JsRealm {
   }
 
   #[inline(always)]
-  pub(crate) fn state_from_scope(scope: &mut v8::PinScope) -> Rc<ContextState> {
+  pub(crate) fn state_from_scope(
+    scope: &mut v8::HandleScope,
+  ) -> Rc<ContextState> {
     let context = scope.get_current_context();
     // SAFETY: slot is valid and set during realm creation
     unsafe {
@@ -324,7 +248,7 @@ impl JsRealm {
   }
 
   #[inline(always)]
-  pub(crate) fn module_map_from(scope: &mut v8::PinScope) -> Rc<ModuleMap> {
+  pub(crate) fn module_map_from(scope: &mut v8::HandleScope) -> Rc<ModuleMap> {
     let context = scope.get_current_context();
     // SAFETY: slot is valid and set during realm creation
     unsafe {
@@ -336,7 +260,7 @@ impl JsRealm {
 
   #[inline(always)]
   pub(crate) fn exception_state_from_scope(
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
   ) -> Rc<ExceptionState> {
     Self::state_from_scope(scope).exception_state.clone()
   }
@@ -353,9 +277,22 @@ impl JsRealm {
     self.0.context_state.unrefed_ops.borrow().len()
   }
 
+  /// For info on the [`v8::Isolate`] parameter, check [`JsRealm#panics`].
+  #[inline(always)]
+  pub fn handle_scope<'s>(
+    &self,
+    isolate: &'s mut v8::Isolate,
+  ) -> v8::HandleScope<'s> {
+    self.0.handle_scope(isolate)
+  }
+
   #[inline(always)]
   pub fn context(&self) -> &v8::Global<v8::Context> {
     self.0.context()
+  }
+
+  pub(crate) fn context_ptr(&self) -> *mut v8::Context {
+    unsafe { self.0.context.get_unchecked() as *const _ as _ }
   }
 
   /// Executes traditional JavaScript code (traditional = not ES modules) in the
@@ -370,19 +307,21 @@ impl JsRealm {
   ///   - "[native code]"
   ///
   /// The same `name` value can be used for multiple executions.
+  ///
+  /// `Error` can usually be downcast to `JsError`.
   pub fn execute_script(
     &self,
     isolate: &mut v8::Isolate,
     name: impl IntoModuleName,
     source_code: impl IntoModuleCodeString,
-  ) -> Result<v8::Global<v8::Value>, Box<JsError>> {
-    context_scope!(scope, self, isolate);
+  ) -> Result<v8::Global<v8::Value>, Error> {
+    let scope = &mut self.0.handle_scope(isolate);
 
-    let source = source_code.into_module_code().v8_string(scope).unwrap();
-    let name = name.into_module_name().v8_string(scope).unwrap();
-    let origin = script_origin(scope, name, false, None);
+    let source = source_code.into_module_code().v8_string(scope);
+    let name = name.into_module_name().v8_string(scope);
+    let origin = bindings::script_origin(scope, name);
 
-    v8::tc_scope!(let tc_scope, scope);
+    let tc_scope = &mut v8::TryCatch::new(scope);
 
     let script = match v8::Script::compile(tc_scope, source, Some(&origin)) {
       Some(script) => script,
@@ -405,93 +344,6 @@ impl JsRealm {
     }
   }
 
-  // TODO(nathanwhit): reduce duplication between this and `execute_script`, and
-  // try to factor out the code cache logic to share with `op_eval_context`
-  pub fn execute_script_with_cache(
-    &self,
-    isolate: &mut v8::Isolate,
-    name: ModuleSpecifier,
-    source_code: impl IntoModuleCodeString,
-    get_cache: &dyn Fn(
-      &ModuleSpecifier,
-      &ModuleSourceCode,
-    ) -> SourceCodeCacheInfo,
-    cache_ready: &dyn Fn(ModuleSpecifier, u64, &[u8]),
-  ) -> Result<v8::Global<v8::Value>, CoreError> {
-    context_scope!(scope, self, isolate);
-
-    let specifier = name.clone();
-    let code = source_code.into_module_code();
-    let source = ModuleSourceCode::String(code);
-    let code_cache = get_cache(&name, &source);
-    let ModuleSourceCode::String(source) = source else {
-      unreachable!()
-    };
-    let name = name.into_module_name().v8_string(scope).unwrap();
-    let source = source.v8_string(scope).unwrap();
-    let origin = script_origin(scope, name, false, None);
-    v8::tc_scope!(let tc_scope, scope);
-
-    let (maybe_script, maybe_code_cache_hash) =
-      if let Some(data) = &code_cache.data {
-        let mut source = v8::script_compiler::Source::new_with_cached_data(
-          source,
-          Some(&origin),
-          v8::CachedData::new(data),
-        );
-        let script = v8::script_compiler::compile(
-          tc_scope,
-          &mut source,
-          v8::script_compiler::CompileOptions::ConsumeCodeCache,
-          v8::script_compiler::NoCacheReason::NoReason,
-        );
-        // Check if the provided code cache is rejected by V8.
-        let rejected = match source.get_cached_data() {
-          Some(cached_data) => cached_data.rejected(),
-          _ => true,
-        };
-        let maybe_code_cache_hash = if rejected {
-          Some(code_cache.hash) // recreate the cache
-        } else {
-          None
-        };
-        (Some(script), maybe_code_cache_hash)
-      } else {
-        (None, Some(code_cache.hash))
-      };
-
-    let script = maybe_script
-      .unwrap_or_else(|| v8::Script::compile(tc_scope, source, Some(&origin)));
-
-    let script = match script {
-      Some(script) => script,
-      None => {
-        let exception = tc_scope.exception().unwrap();
-        return Ok(exception_to_err_result(tc_scope, exception, false, false)?);
-      }
-    };
-
-    if let Some(code_cache_hash) = maybe_code_cache_hash {
-      let unbound_script = script.get_unbound_script(tc_scope);
-      let code_cache = unbound_script
-        .create_code_cache()
-        .ok_or_else(|| CreateCodeCacheError(specifier.clone()))?;
-      cache_ready(specifier, code_cache_hash, &code_cache);
-    }
-
-    match script.run(tc_scope) {
-      Some(value) => {
-        let value_handle = v8::Global::new(tc_scope, value);
-        Ok(value_handle)
-      }
-      None => {
-        assert!(tc_scope.has_caught());
-        let exception = tc_scope.exception().unwrap();
-        Ok(exception_to_err_result(tc_scope, exception, false, false)?)
-      }
-    }
-  }
-
   /// Returns the namespace object of a module.
   ///
   /// This is only available after module evaluation has completed.
@@ -500,14 +352,16 @@ impl JsRealm {
     &self,
     isolate: &mut v8::Isolate,
     module_id: ModuleId,
-  ) -> Result<v8::Global<v8::Object>, CoreError> {
-    context_scope!(scope, self, isolate);
-    self.0.module_map().get_module_namespace(scope, module_id)
+  ) -> Result<v8::Global<v8::Object>, Error> {
+    self
+      .0
+      .module_map()
+      .get_module_namespace(&mut self.handle_scope(isolate), module_id)
   }
 
   pub(crate) fn instantiate_module(
     &self,
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     id: ModuleId,
   ) -> Result<(), v8::Global<v8::Value>> {
     self.0.module_map().instantiate_module(scope, id)
@@ -534,40 +388,32 @@ impl JsRealm {
     isolate: &mut v8::Isolate,
     specifier: &ModuleSpecifier,
     code: Option<ModuleCodeString>,
-  ) -> Result<ModuleId, CoreError> {
+  ) -> Result<ModuleId, Error> {
     let module_map_rc = self.0.module_map();
     if let Some(code) = code {
-      context_scope!(scope, self, isolate);
+      let scope = &mut self.handle_scope(isolate);
       // true for main module
       module_map_rc
-        .new_es_module(
-          scope,
-          true,
-          specifier.to_string().into(),
-          code,
-          false,
-          None,
-        )
-        .map_err(|e| e.into_error(scope, false, false))?;
+        .new_es_module(scope, true, specifier.to_owned(), code, false, None)
+        .map_err(|e| e.into_any_error(scope, false, false))?;
     }
 
     let mut load =
-      ModuleMap::load_main(module_map_rc.clone(), specifier.to_string())
-        .await?;
+      ModuleMap::load_main(module_map_rc.clone(), &specifier).await?;
 
     while let Some(load_result) = load.next().await {
       let (request, info) = load_result?;
-      context_scope!(scope, self, isolate);
+      let scope = &mut self.handle_scope(isolate);
       load
         .register_and_recurse(scope, &request, info)
-        .map_err(|e| e.into_error(scope, false, false))?;
+        .map_err(|e| e.into_any_error(scope, false, false))?;
     }
 
     let root_id = load.root_module_id.expect("Root module should be loaded");
-    context_scope!(scope, self, isolate);
+    let scope = &mut self.handle_scope(isolate);
     self.instantiate_module(scope, root_id).map_err(|e| {
       let exception = v8::Local::new(scope, e);
-      exception_to_err(scope, exception, false, false)
+      exception_to_err_result::<()>(scope, exception, false, false).unwrap_err()
     })?;
     Ok(root_id)
   }
@@ -585,40 +431,35 @@ impl JsRealm {
   pub(crate) async fn load_side_es_module_from_code(
     &self,
     isolate: &mut v8::Isolate,
-    specifier: String,
+    specifier: &ModuleSpecifier,
     code: Option<ModuleCodeString>,
-  ) -> Result<ModuleId, CoreError> {
+  ) -> Result<ModuleId, Error> {
     let module_map_rc = self.0.module_map();
     if let Some(code) = code {
       let specifier = specifier.to_owned();
-      context_scope!(scope, self, isolate);
+      let scope = &mut self.handle_scope(isolate);
       // false for side module (not main module)
       module_map_rc
-        .new_es_module(scope, false, specifier.into(), code, false, None)
-        .map_err(|e| e.into_error(scope, false, false))?;
+        .new_es_module(scope, false, specifier, code, false, None)
+        .map_err(|e| e.into_any_error(scope, false, false))?;
     }
 
-    let mut load = ModuleMap::load_side(
-      module_map_rc,
-      specifier,
-      crate::modules::SideModuleKind::Async,
-      None,
-    )
-    .await?;
+    let mut load =
+      ModuleMap::load_side(module_map_rc.clone(), &specifier).await?;
 
     while let Some(load_result) = load.next().await {
       let (request, info) = load_result?;
-      context_scope!(scope, self, isolate);
+      let scope = &mut self.handle_scope(isolate);
       load
         .register_and_recurse(scope, &request, info)
-        .map_err(|e| e.into_error(scope, false, false))?;
+        .map_err(|e| e.into_any_error(scope, false, false))?;
     }
 
     let root_id = load.root_module_id.expect("Root module should be loaded");
-    context_scope!(scope, self, isolate);
+    let scope = &mut self.handle_scope(isolate);
     self.instantiate_module(scope, root_id).map_err(|e| {
       let exception = v8::Local::new(scope, e);
-      exception_to_err(scope, exception, false, false)
+      exception_to_err_result::<()>(scope, exception, false, false).unwrap_err()
     })?;
     Ok(root_id)
   }
@@ -635,9 +476,9 @@ impl JsRealm {
     isolate: &mut v8::Isolate,
     module_specifier: ModuleName,
     code: ModuleCodeString,
-  ) -> Result<v8::Global<v8::Value>, CoreError> {
+  ) -> Result<v8::Global<v8::Value>, Error> {
     let module_map_rc = self.0.module_map();
-    context_scope!(scope, self, isolate);
+    let scope = &mut self.handle_scope(isolate);
     module_map_rc.lazy_load_es_module_with_code(
       scope,
       module_specifier.as_str(),

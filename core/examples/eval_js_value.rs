@@ -1,4 +1,4 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 //!  This example shows you how to evaluate JavaScript expression and deserialize
 //!  return value into a Rust object.
 
@@ -6,9 +6,9 @@
 // Here we are deserializing to `serde_json::Value` but you can
 // deserialize to any other type that implements the `Deserialize` trait.
 
+use deno_core::v8;
 use deno_core::JsRuntime;
 use deno_core::RuntimeOptions;
-use deno_core::v8;
 
 fn main() {
   let mut runtime = JsRuntime::new(RuntimeOptions::default());
@@ -31,7 +31,7 @@ fn eval(
   let res = context.execute_script("<anon>", code);
   match res {
     Ok(global) => {
-      deno_core::scope!(scope, context);
+      let scope = &mut context.handle_scope();
       let local = v8::Local::new(scope, global);
       // Deserialize a `v8` object into a Rust type using `serde_v8`,
       // in this case deserialize to a JSON `Value`.

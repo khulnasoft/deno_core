@@ -1,5 +1,4 @@
-// deno-lint-ignore-file no-explicit-any
-// Copyright 2018-2025 the Deno authors. MIT license.
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 
 const { op_test_register } = Deno.core.ops;
 
@@ -13,34 +12,12 @@ export function test(test: () => void | Promise<void>) {
 /**
  * Assert a value is truthy.
  */
-export function assert(value: any, message?: string | undefined) {
+export function assert(value, message?: string | undefined) {
   if (!value) {
     const assertion = "Failed assertion" + (message ? `: ${message}` : "");
     console.debug(assertion);
     throw new Error(assertion);
   }
-}
-
-export function assertThrows(
-  fn: () => void,
-  errorClass: any,
-  message?: string | undefined,
-) {
-  try {
-    fn();
-  } catch (e) {
-    if (e instanceof errorClass) {
-      if (message) {
-        assert(
-          e.message.includes(message),
-          `Expected message to include ${message}`,
-        );
-      }
-      return;
-    }
-    throw e;
-  }
-  throw new Error("Expected function to throw");
 }
 
 /**
@@ -54,14 +31,14 @@ export function fail(reason: string) {
 /**
  * Assert two values match (==).
  */
-export function assertEquals(a1: any, a2: any) {
+export function assertEquals(a1, a2) {
   assert(a1 == a2, `${a1} != ${a2}`);
 }
 
 /**
  * Assert two arrays match (==).
  */
-export function assertArrayEquals(a1: ArrayLike<any>, a2: ArrayLike<any>) {
+export function assertArrayEquals(a1, a2) {
   assertEquals(a1.length, a2.length);
 
   for (const index in a1) {

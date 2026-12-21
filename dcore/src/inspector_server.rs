@@ -1,23 +1,24 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 
 // Alias for the future `!` type.
 use core::convert::Infallible as Never;
-use deno_core::InspectorMsg;
-use deno_core::InspectorSessionChannels;
-use deno_core::InspectorSessionKind;
-use deno_core::InspectorSessionProxy;
-use deno_core::JsRuntimeInspector;
 use deno_core::anyhow::Context;
+use deno_core::error::AnyError;
 use deno_core::futures::channel::mpsc;
 use deno_core::futures::channel::mpsc::UnboundedReceiver;
 use deno_core::futures::channel::mpsc::UnboundedSender;
 use deno_core::futures::channel::oneshot;
 use deno_core::futures::prelude::*;
+use deno_core::futures::select;
 use deno_core::futures::stream::StreamExt;
-use deno_core::serde_json::Value;
+use deno_core::futures::task::Poll;
 use deno_core::serde_json::json;
+use deno_core::serde_json::Value;
 use deno_core::unsync::spawn;
 use deno_core::url::Url;
+use deno_core::InspectorMsg;
+use deno_core::InspectorSessionProxy;
+use deno_core::JsRuntime;
 use fastwebsockets::Frame;
 use fastwebsockets::OpCode;
 use fastwebsockets::WebSocket;
@@ -29,7 +30,6 @@ use std::net::SocketAddr;
 use std::pin::pin;
 use std::process;
 use std::rc::Rc;
-use std::task::Poll;
 use std::thread;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
@@ -45,10 +45,7 @@ pub struct InspectorServer {
 }
 
 impl InspectorServer {
-  pub fn new(
-    host: SocketAddr,
-    name: &'static str,
-  ) -> Result<Self, anyhow::Error> {
+  pub fn new(host: SocketAddr, name: &'static str) -> Result<Self, AnyError> {
     let (register_inspector_tx, register_inspector_rx) =
       mpsc::unbounded::<InspectorInfo>();
 
@@ -88,12 +85,13 @@ impl InspectorServer {
   pub fn register_inspector(
     &self,
     module_url: String,
-    inspector: Rc<JsRuntimeInspector>,
+    js_runtime: &mut JsRuntime,
     wait_for_session: bool,
   ) {
+    let inspector_rc = js_runtime.inspector();
+    let mut inspector = inspector_rc.borrow_mut();
     let session_sender = inspector.get_session_sender();
     let deregister_rx = inspector.add_deregister_handler();
-
     let info = InspectorInfo::new(
       self.host,
       session_sender,
@@ -132,16 +130,16 @@ fn handle_ws_request(
     .strip_prefix("/ws/")
     .and_then(|s| Uuid::parse_str(s).ok());
 
-  let Some(uuid) = maybe_uuid else {
+  if maybe_uuid.is_none() {
     return http::Response::builder()
       .status(http::StatusCode::BAD_REQUEST)
       .body(Box::new(Bytes::from("Malformed inspector UUID").into()));
-  };
+  }
 
   // run in a block to not hold borrow to `inspector_map` for too long
   let new_session_tx = {
     let inspector_map = inspector_map_rc.borrow();
-    let maybe_inspector_info = inspector_map.get(&uuid);
+    let maybe_inspector_info = inspector_map.get(&maybe_uuid.unwrap());
 
     if maybe_inspector_info.is_none() {
       return http::Response::builder()
@@ -155,19 +153,28 @@ fn handle_ws_request(
   let (parts, _) = req.into_parts();
   let mut req = http::Request::from_parts(parts, body);
 
-  let Ok((resp, upgrade_fut)) = fastwebsockets::upgrade::upgrade(&mut req)
-  else {
-    return http::Response::builder()
-      .status(http::StatusCode::BAD_REQUEST)
-      .body(Box::new(
-        Bytes::from("Not a valid Websocket Request").into(),
-      ));
+  let (resp, fut) = match fastwebsockets::upgrade::upgrade(&mut req) {
+    Ok((resp, fut)) => {
+      let (parts, _body) = resp.into_parts();
+      let resp = http::Response::from_parts(
+        parts,
+        Box::new(http_body_util::Full::new(Bytes::new())),
+      );
+      (resp, fut)
+    }
+    _ => {
+      return http::Response::builder()
+        .status(http::StatusCode::BAD_REQUEST)
+        .body(Box::new(
+          Bytes::from("Not a valid Websocket Request").into(),
+        ));
+    }
   };
 
   // spawn a task that will wait for websocket connection and then pump messages between
   // the socket and inspector proxy
   spawn(async move {
-    let websocket = match upgrade_fut.await {
+    let websocket = match fut.await {
       Ok(w) => w,
       Err(err) => {
         eprintln!(
@@ -184,13 +191,8 @@ fn handle_ws_request(
     let (inbound_tx, inbound_rx) = mpsc::unbounded();
 
     let inspector_session_proxy = InspectorSessionProxy {
-      channels: InspectorSessionChannels::Regular {
-        tx: outbound_tx,
-        rx: inbound_rx,
-      },
-      kind: InspectorSessionKind::NonBlocking {
-        wait_for_disconnect: true,
-      },
+      tx: outbound_tx,
+      rx: inbound_rx,
     };
 
     eprintln!("Debugger session started.");
@@ -198,11 +200,6 @@ fn handle_ws_request(
     pump_websocket_messages(websocket, inbound_tx, outbound_rx).await;
   });
 
-  let (parts, _body) = resp.into_parts();
-  let resp = http::Response::from_parts(
-    parts,
-    Box::new(http_body_util::Full::new(Bytes::new())),
-  );
   Ok(resp)
 }
 
@@ -246,23 +243,35 @@ async fn server(
     Rc::new(RefCell::new(HashMap::<Uuid, InspectorInfo>::new()));
 
   let inspector_map = Rc::clone(&inspector_map_);
-  let register_inspector_handler =
-    listen_for_new_inspectors(register_inspector_rx, inspector_map.clone())
-      .boxed_local();
+  let mut register_inspector_handler = pin!(register_inspector_rx
+    .map(|info| {
+      eprintln!(
+        "Debugger listening on {}",
+        info.get_websocket_debugger_url(&info.host.to_string())
+      );
+      eprintln!("Visit chrome://inspect to connect to the debugger.");
+      if info.wait_for_session {
+        eprintln!("Deno is waiting for debugger to connect.");
+      }
+      if inspector_map.borrow_mut().insert(info.uuid, info).is_some() {
+        panic!("Inspector UUID already in map");
+      }
+    })
+    .collect::<()>());
 
   let inspector_map = Rc::clone(&inspector_map_);
-  let deregister_inspector_handler = future::poll_fn(|cx| {
+  let mut deregister_inspector_handler = pin!(future::poll_fn(|cx| {
     inspector_map
       .borrow_mut()
       .retain(|_, info| info.deregister_rx.poll_unpin(cx) == Poll::Pending);
     Poll::<Never>::Pending
   })
-  .boxed_local();
+  .fuse());
 
   let json_version_response = json!({
     "Browser": name,
     "Protocol-Version": "1.3",
-    "V8-Version": deno_core::v8::VERSION_STRING,
+    "V8-Version": deno_core::v8_version(),
   });
 
   // Create the server manually so it can use the Local Executor
@@ -274,7 +283,7 @@ async fn server(
     }
   };
 
-  let server_handler = async move {
+  let mut server_handler = pin!(deno_core::unsync::spawn(async move {
     loop {
       let mut rx = shutdown_server_rx.resubscribe();
       let mut shutdown_rx = pin!(rx.recv());
@@ -358,32 +367,13 @@ async fn server(
         }
       });
     }
-  }
-  .boxed_local();
+  })
+  .fuse());
 
-  tokio::select! {
+  select! {
     _ = register_inspector_handler => {},
     _ = deregister_inspector_handler => unreachable!(),
     _ = server_handler => {},
-  }
-}
-
-async fn listen_for_new_inspectors(
-  mut register_inspector_rx: UnboundedReceiver<InspectorInfo>,
-  inspector_map: Rc<RefCell<HashMap<Uuid, InspectorInfo>>>,
-) {
-  while let Some(info) = register_inspector_rx.next().await {
-    eprintln!(
-      "Debugger listening on {}",
-      info.get_websocket_debugger_url(&info.host.to_string())
-    );
-    eprintln!("Visit chrome://inspect to connect to the debugger.");
-    if info.wait_for_session {
-      eprintln!("Deno is waiting for debugger to connect.");
-    }
-    if inspector_map.borrow_mut().insert(info.uuid, info).is_some() {
-      panic!("Inspector UUID already in map");
-    }
   }
 }
 
@@ -406,31 +396,31 @@ async fn pump_websocket_messages(
 ) {
   'pump: loop {
     tokio::select! {
-      Some(msg) = outbound_rx.next() => {
-        let msg = Frame::text(msg.content.into_bytes().into());
-        let _ = websocket.write_frame(msg).await;
-      }
-      Ok(msg) = websocket.read_frame() => {
-        match msg.opcode {
-          OpCode::Text => {
-            if let Ok(s) = String::from_utf8(msg.payload.to_vec()) {
-              let _ = inbound_tx.unbounded_send(s);
-            }
-          }
-          OpCode::Close => {
-            // Users don't care if there was an error coming from debugger,
-            // just about the fact that debugger did disconnect.
-            eprintln!("Debugger session ended");
-            break 'pump;
-          }
-          _ => {
-              // Ignore other messages.
-          }
+        Some(msg) = outbound_rx.next() => {
+            let msg = Frame::text(msg.content.into_bytes().into());
+            let _ = websocket.write_frame(msg).await;
         }
-      }
-      else => {
-        break 'pump;
-      }
+        Ok(msg) = websocket.read_frame() => {
+            match msg.opcode {
+                OpCode::Text => {
+                    if let Ok(s) = String::from_utf8(msg.payload.to_vec()) {
+                      let _ = inbound_tx.unbounded_send(s);
+                    }
+                }
+                OpCode::Close => {
+                    // Users don't care if there was an error coming from debugger,
+                    // just about the fact that debugger did disconnect.
+                    eprintln!("Debugger session ended");
+                    break 'pump;
+                }
+                _ => {
+                    // Ignore other messages.
+                }
+            }
+        }
+        else => {
+          break 'pump;
+        }
     }
   }
 }
@@ -487,9 +477,9 @@ impl InspectorInfo {
 
   fn get_frontend_url(&self, host: &str) -> String {
     format!(
-      "devtools://devtools/bundled/js_app.html?ws={}/ws/{}&experiments=true&v8only=true",
-      host, &self.uuid
-    )
+        "devtools://devtools/bundled/js_app.html?ws={}/ws/{}&experiments=true&v8only=true",
+        host, &self.uuid
+      )
   }
 
   fn get_title(&self) -> String {

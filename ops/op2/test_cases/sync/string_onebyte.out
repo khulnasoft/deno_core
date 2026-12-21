@@ -10,44 +10,25 @@ const fn op_string_onebyte() -> ::deno_core::_ops::OpDecl {
             ::deno_core::__op_name_fast!(op_string_onebyte),
             false,
             false,
-            false,
             1usize as u8,
-            false,
             Self::v8_fn_ptr as _,
             Self::v8_fn_ptr_metrics as _,
-            ::deno_core::AccessorType::None,
             Some({
-                use deno_core::v8::fast_api::Type as CType;
-                use deno_core::v8;
-                deno_core::v8::fast_api::CFunction::new(
-                    Self::v8_fn_ptr_fast as _,
-                    &deno_core::v8::fast_api::CFunctionInfo::new(
-                        v8::fast_api::CTypeInfo::new(
-                            CType::Uint32,
-                            v8::fast_api::Flags::empty(),
-                        ),
-                        &[CType::V8Value.as_info(), CType::SeqOneByteString.as_info()],
-                        deno_core::v8::fast_api::Int64Representation::BigInt,
-                    ),
+                use deno_core::v8::fast_api::Type;
+                use deno_core::v8::fast_api::CType;
+                deno_core::v8::fast_api::FastFunction::new_with_bigint(
+                    &[Type::V8Value, Type::SeqOneByteString],
+                    CType::Uint32,
+                    Self::v8_fn_ptr_fast as *const ::std::ffi::c_void,
                 )
             }),
             Some({
-                use deno_core::v8::fast_api::Type as CType;
-                use deno_core::v8;
-                deno_core::v8::fast_api::CFunction::new(
-                    Self::v8_fn_ptr_fast_metrics as _,
-                    &deno_core::v8::fast_api::CFunctionInfo::new(
-                        v8::fast_api::CTypeInfo::new(
-                            CType::Uint32,
-                            v8::fast_api::Flags::empty(),
-                        ),
-                        &[
-                            CType::V8Value.as_info(),
-                            CType::SeqOneByteString.as_info(),
-                            CType::CallbackOptions.as_info(),
-                        ],
-                        deno_core::v8::fast_api::Int64Representation::BigInt,
-                    ),
+                use deno_core::v8::fast_api::Type;
+                use deno_core::v8::fast_api::CType;
+                deno_core::v8::fast_api::FastFunction::new_with_bigint(
+                    &[Type::V8Value, Type::SeqOneByteString, Type::CallbackOptions],
+                    CType::Uint32,
+                    Self::v8_fn_ptr_fast_metrics as *const ::std::ffi::c_void,
                 )
             }),
             ::deno_core::OpMetadata {
@@ -57,7 +38,7 @@ const fn op_string_onebyte() -> ::deno_core::_ops::OpDecl {
     }
     impl op_string_onebyte {
         pub const fn name() -> &'static str {
-            <Self as deno_core::_ops::Op>::NAME
+            stringify!(op_string_onebyte)
         }
         #[allow(clippy::too_many_arguments)]
         extern "C" fn v8_fn_ptr_fast_metrics<'s>(
@@ -73,7 +54,7 @@ const fn op_string_onebyte() -> ::deno_core::_ops::OpDecl {
             let opctx: &'s _ = unsafe {
                 &*(deno_core::v8::Local::<
                     deno_core::v8::External,
-                >::cast_unchecked(unsafe { fast_api_callback_options.data })
+                >::cast(unsafe { fast_api_callback_options.data.data })
                     .value() as *const deno_core::_ops::OpCtx)
             };
             deno_core::_ops::dispatch_metrics_fast(
@@ -102,6 +83,7 @@ const fn op_string_onebyte() -> ::deno_core::_ops::OpDecl {
             };
             result as _
         }
+        #[inline(always)]
         fn slow_function_impl<'s>(
             info: &'s deno_core::v8::FunctionCallbackInfo,
         ) -> usize {
@@ -114,21 +96,26 @@ const fn op_string_onebyte() -> ::deno_core::_ops::OpDecl {
                 info,
             );
             let opctx: &'s _ = unsafe {
-                &*(deno_core::v8::Local::<
-                    deno_core::v8::External,
-                >::cast_unchecked(args.data())
+                &*(deno_core::v8::Local::<deno_core::v8::External>::cast(args.data())
                     .value() as *const deno_core::_ops::OpCtx)
             };
-            let mut scope = unsafe {
-                deno_core::v8::Isolate::from_raw_isolate_ptr(opctx.isolate)
-            };
-            let mut scope = &mut scope;
+            let mut scope = unsafe { &mut *opctx.isolate };
             let result = {
                 let arg0 = args.get(0usize as i32);
                 let arg0 = match deno_core::_ops::to_cow_one_byte(&mut scope, &arg0) {
                     Ok(arg0) => arg0,
                     Err(arg0) => {
-                        deno_core::_ops::throw_error_one_byte_info(&info, arg0);
+                        let mut scope = unsafe {
+                            deno_core::v8::CallbackScope::new(info)
+                        };
+                        let msg = deno_core::v8::String::new_from_one_byte(
+                                &mut scope,
+                                arg0.as_bytes(),
+                                deno_core::v8::NewStringType::Normal,
+                            )
+                            .unwrap();
+                        let exc = deno_core::v8::Exception::type_error(&mut scope, msg);
+                        scope.throw_exception(exc);
                         return 1;
                     }
                 };
@@ -149,9 +136,7 @@ const fn op_string_onebyte() -> ::deno_core::_ops::OpDecl {
                 info,
             );
             let opctx: &'s _ = unsafe {
-                &*(deno_core::v8::Local::<
-                    deno_core::v8::External,
-                >::cast_unchecked(args.data())
+                &*(deno_core::v8::Local::<deno_core::v8::External>::cast(args.data())
                     .value() as *const deno_core::_ops::OpCtx)
             };
             deno_core::_ops::dispatch_metrics_slow(
@@ -173,7 +158,7 @@ const fn op_string_onebyte() -> ::deno_core::_ops::OpDecl {
         }
     }
     impl op_string_onebyte {
-        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
         fn call(s: Cow<[u8]>) -> u32 {
             s.len() as _
         }

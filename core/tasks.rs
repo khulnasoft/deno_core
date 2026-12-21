@@ -1,17 +1,17 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 
 use futures::task::AtomicWaker;
 use std::marker::PhantomData;
 use std::ops::DerefMut;
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::task::Context;
 use std::task::Poll;
 
-type UnsendTask = Box<dyn FnOnce(&mut v8::PinScope) + 'static>;
-type SendTask = Box<dyn FnOnce(&mut v8::PinScope) + Send + 'static>;
+type UnsendTask = Box<dyn FnOnce(&mut v8::HandleScope) + 'static>;
+type SendTask = Box<dyn FnOnce(&mut v8::HandleScope) + Send + 'static>;
 
 static_assertions::assert_not_impl_any!(V8TaskSpawnerFactory: Send);
 static_assertions::assert_not_impl_any!(V8TaskSpawner: Send);
@@ -84,8 +84,7 @@ impl V8TaskSpawnerFactory {
 
     // SAFETY: we are removing the Send trait as we return the tasks here to prevent
     // these tasks from accidentally leaking to another thread.
-    let tasks =
-      unsafe { std::mem::transmute::<Vec<SendTask>, Vec<UnsendTask>>(tasks) };
+    let tasks = unsafe { std::mem::transmute(tasks) };
     Poll::Ready(tasks)
   }
 
@@ -125,12 +124,12 @@ impl V8TaskSpawner {
   /// event loop's [`v8::HandleScope`].
   pub fn spawn<F>(&self, f: F)
   where
-    F: FnOnce(&mut v8::PinScope<'_, '_>) + 'static,
+    F: FnOnce(&mut v8::HandleScope) + 'static,
   {
-    let task: Box<dyn FnOnce(&mut v8::PinScope<'_, '_>)> = Box::new(f);
+    let task: Box<dyn FnOnce(&mut v8::HandleScope<'_>)> = Box::new(f);
     // SAFETY: we are transmuting Send into a !Send handle but we guarantee this object will never
     // leave the current thread because `V8TaskSpawner` is !Send.
-    let task: Box<dyn FnOnce(&mut v8::PinScope<'_, '_>) + Send> =
+    let task: Box<dyn FnOnce(&mut v8::HandleScope<'_>) + Send> =
       unsafe { std::mem::transmute(task) };
     self.tasks.spawn(task)
   }
@@ -163,7 +162,7 @@ impl V8CrossThreadTaskSpawner {
   /// event loop's [`v8::HandleScope`].
   pub fn spawn<F>(&self, f: F)
   where
-    F: FnOnce(&mut v8::PinScope<'_, '_>) + Send + 'static,
+    F: FnOnce(&mut v8::HandleScope) + Send + 'static,
   {
     self.tasks.spawn(Box::new(f))
   }
@@ -191,11 +190,11 @@ impl V8CrossThreadTaskSpawner {
   /// event loop's [`v8::HandleScope`].
   pub fn spawn_blocking<'a, F, T>(&self, f: F) -> T
   where
-    F: FnOnce(&mut v8::PinScope) -> T + Send + 'a,
+    F: FnOnce(&mut v8::HandleScope) -> T + Send + 'a,
     T: Send + 'a,
   {
     let (tx, rx) = std::sync::mpsc::sync_channel(0);
-    let task: Box<dyn FnOnce(&mut v8::PinScope<'_, '_>) + Send> =
+    let task: Box<dyn FnOnce(&mut v8::HandleScope<'_>) + Send> =
       Box::new(|scope| {
         let r = f(scope);
         _ = tx.send(r);

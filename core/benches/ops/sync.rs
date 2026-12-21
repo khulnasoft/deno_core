@@ -1,7 +1,7 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 #![allow(deprecated)]
 use bencher::*;
+use deno_core::error::generic_error;
 use deno_core::*;
 use std::borrow::Cow;
 use std::ffi::c_void;
@@ -11,8 +11,6 @@ deno_core::extension!(
   ops = [
     op_void,
     op_void_nofast,
-    op_void_no_side_effects,
-    op_void_nofast_no_side_effects,
     op_void_metrics,
     op_void_nofast_metrics,
     op_u32,
@@ -20,11 +18,12 @@ deno_core::extension!(
     op_string,
     op_string_onebyte,
     op_string_bytestring,
-    op_string_bytestring_no_side_effects,
     op_string_option_u32,
     op_local,
     op_local_scope,
     op_local_nofast,
+    op_global,
+    op_global_scope,
     op_scope,
     op_isolate_nofast,
     op_make_external,
@@ -46,14 +45,8 @@ deno_core::extension!(
 #[op2(fast)]
 pub fn op_void() {}
 
-#[op2(fast, no_side_effects)]
-pub fn op_void_no_side_effects() {}
-
 #[op2(nofast)]
 pub fn op_void_nofast() {}
-
-#[op2(nofast, no_side_effects)]
-pub fn op_void_nofast_no_side_effects() {}
 
 #[op2(fast)]
 pub fn op_void_metrics() {}
@@ -86,11 +79,6 @@ pub fn op_string_bytestring(#[serde] s: ByteString) -> u32 {
   s.len() as _
 }
 
-#[op2(no_side_effects)]
-pub fn op_string_bytestring_no_side_effects(#[serde] s: ByteString) -> u32 {
-  s.len() as _
-}
-
 #[op2]
 pub fn op_string_option_u32(#[string] s: &str) -> Option<u32> {
   Some(s.len() as _)
@@ -99,21 +87,28 @@ pub fn op_string_option_u32(#[string] s: &str) -> Option<u32> {
 #[op2(fast)]
 pub fn op_local(_s: v8::Local<v8::String>) {}
 
-#[op2(fast)]
-pub fn op_local_scope<'s>(
-  _scope: &mut v8::PinScope<'s, '_>,
-  _s: v8::Local<'s, v8::String>,
-) {
+#[op2]
+pub fn op_local_scope(_scope: &mut v8::HandleScope, _s: v8::Local<v8::String>) {
 }
 
 #[op2(nofast)]
 pub fn op_local_nofast(_s: v8::Local<v8::String>) {}
 
-#[op2(fast)]
-pub fn op_scope(_scope: &mut v8::PinScope) {}
+#[op2]
+pub fn op_global(#[global] _s: v8::Global<v8::String>) {}
+
+#[op2]
+pub fn op_global_scope(
+  _scope: &mut v8::HandleScope,
+  #[global] _s: v8::Global<v8::String>,
+) {
+}
+
+#[op2]
+pub fn op_scope(_scope: &mut v8::HandleScope) {}
 
 #[op2(nofast)]
-pub fn op_isolate_nofast(_isolate: &mut v8::Isolate) {}
+pub fn op_isolate_nofast(_isolate: *mut v8::Isolate) {}
 
 #[op2(fast)]
 pub fn op_make_external() -> *const c_void {
@@ -160,7 +155,7 @@ fn bench_op(
   );
 
   let mut runtime = JsRuntime::new(RuntimeOptions {
-    extensions: vec![testing::init()],
+    extensions: vec![testing::init_ops_and_esm()],
     // We need to feature gate this here to prevent IDE errors
     #[cfg(feature = "unsafe_runtime_options")]
     unsafe_expose_natives_and_gc: true,
@@ -174,11 +169,8 @@ fn bench_op(
     })),
     ..Default::default()
   });
-  let err_mapper = |err| {
-    deno_error::JsErrorBox::generic(format!(
-      "{op} test failed ({call}): {err:?}"
-    ))
-  };
+  let err_mapper =
+    |err| generic_error(format!("{op} test failed ({call}): {err:?}"));
 
   let args = (0..arg_count)
     .map(|n| format!("arg{n}"))
@@ -203,15 +195,15 @@ fn bench_op(
     .map_err(err_mapper)
     .unwrap();
   let bench = runtime.execute_script("", ascii_str!("bench")).unwrap();
-  deno_core::scope!(scope, &mut runtime);
+  let mut scope = runtime.handle_scope();
   #[allow(clippy::unnecessary_fallible_conversions)]
   let bench: v8::Local<v8::Function> =
-    v8::Local::<v8::Value>::new(scope, bench)
+    v8::Local::<v8::Value>::new(&mut scope, bench)
       .try_into()
       .unwrap();
   b.iter(|| {
-    let recv = v8::undefined(scope).into();
-    bench.call(scope, recv, &[]);
+    let recv = v8::undefined(&mut scope).into();
+    bench.call(&mut scope, recv, &[]);
   });
 }
 
@@ -236,26 +228,6 @@ fn bench_op_void_2x(b: &mut Bencher) {
 /// A void function with no return value.
 fn bench_op_void_nofast(b: &mut Bencher) {
   bench_op(b, BENCH_COUNT, "op_void_nofast", 0, "op_void_nofast();");
-}
-
-fn bench_op_void_no_side_effects(b: &mut Bencher) {
-  bench_op(
-    b,
-    BENCH_COUNT,
-    "op_void_no_side_effects",
-    0,
-    "op_void_no_side_effects();",
-  );
-}
-
-fn bench_op_void_nofast_no_side_effects(b: &mut Bencher) {
-  bench_op(
-    b,
-    BENCH_COUNT,
-    "op_void_nofast_no_side_effects",
-    0,
-    "op_void_nofast_no_side_effects();",
-  );
 }
 
 /// A void function with no return value.
@@ -292,13 +264,7 @@ fn bench_op_option_u32(b: &mut Bencher) {
 
 /// A string function with a numeric return value.
 fn bench_op_string(b: &mut Bencher) {
-  bench_op(
-    b,
-    BENCH_COUNT,
-    "op_string",
-    1,
-    "accum += op_string('this is a reasonably long string that we would like to get the length of!');",
-  );
+  bench_op(b, BENCH_COUNT, "op_string", 1, "accum += op_string('this is a reasonably long string that we would like to get the length of!');");
 }
 
 /// A string function with a numeric return value.
@@ -325,13 +291,7 @@ fn bench_op_string_large_1000000(b: &mut Bencher) {
 
 /// A string function with a numeric return value.
 fn bench_op_string_onebyte(b: &mut Bencher) {
-  bench_op(
-    b,
-    BENCH_COUNT,
-    "op_string_onebyte",
-    1,
-    "accum += op_string_onebyte('this is a reasonably long string that we would like to get the length of!');",
-  );
+  bench_op(b, BENCH_COUNT, "op_string_onebyte", 1, "accum += op_string_onebyte('this is a reasonably long string that we would like to get the length of!');");
 }
 
 /// A string function with a numeric return value.
@@ -358,23 +318,7 @@ fn bench_op_string_onebyte_large_1000000(b: &mut Bencher) {
 
 /// A string function with a numeric return value.
 fn bench_op_string_bytestring(b: &mut Bencher) {
-  bench_op(
-    b,
-    BENCH_COUNT,
-    "op_string_bytestring",
-    1,
-    "accum += op_string_bytestring('this is a reasonably long string that we would like to get the length of!');",
-  );
-}
-
-fn bench_op_string_bytestring_no_side_effects(b: &mut Bencher) {
-  bench_op(
-    b,
-    BENCH_COUNT,
-    "op_string_bytestring_no_side_effects",
-    1,
-    "accum += op_string_bytestring_no_side_effects('this is a reasonably long string that we would like to get the length of!');",
-  );
+  bench_op(b, BENCH_COUNT, "op_string_bytestring", 1, "accum += op_string_bytestring('this is a reasonably long string that we would like to get the length of!');");
 }
 
 /// A string function with a numeric return value.
@@ -401,46 +345,32 @@ fn bench_op_string_large_utf8_1000000(b: &mut Bencher) {
 
 /// A string function with an option numeric return value.
 fn bench_op_string_option_u32(b: &mut Bencher) {
-  bench_op(
-    b,
-    BENCH_COUNT,
-    "op_string_option_u32",
-    1,
-    "accum += op_string_option_u32('this is a reasonably long string that we would like to get the length of!');",
-  );
+  bench_op(b, BENCH_COUNT, "op_string_option_u32", 1, "accum += op_string_option_u32('this is a reasonably long string that we would like to get the length of!');");
 }
 
 /// A fast function that takes a v8::Local<String>
 fn bench_op_v8_local(b: &mut Bencher) {
-  bench_op(
-    b,
-    BENCH_COUNT,
-    "op_local",
-    1,
-    "op_local('this is a reasonably long string that we would like to get the length of!');",
-  );
+  bench_op(b, BENCH_COUNT, "op_local", 1, "op_local('this is a reasonably long string that we would like to get the length of!');");
 }
 
 /// A function that takes a v8::Local<String>
 fn bench_op_v8_local_scope(b: &mut Bencher) {
-  bench_op(
-    b,
-    BENCH_COUNT,
-    "op_local_scope",
-    1,
-    "op_local_scope('this is a reasonably long string that we would like to get the length of!');",
-  );
+  bench_op(b, BENCH_COUNT, "op_local_scope", 1, "op_local_scope('this is a reasonably long string that we would like to get the length of!');");
 }
 
 /// A function that takes a v8::Local<String>
 fn bench_op_v8_local_nofast(b: &mut Bencher) {
-  bench_op(
-    b,
-    BENCH_COUNT,
-    "op_local_nofast",
-    1,
-    "op_local_nofast('this is a reasonably long string that we would like to get the length of!');",
-  );
+  bench_op(b, BENCH_COUNT, "op_local_nofast", 1, "op_local_nofast('this is a reasonably long string that we would like to get the length of!');");
+}
+
+/// A function that takes a v8::Global<String>
+fn bench_op_v8_global(b: &mut Bencher) {
+  bench_op(b, BENCH_COUNT, "op_global", 1, "op_global('this is a reasonably long string that we would like to get the length of!');");
+}
+
+/// A function that takes a v8::Global<String>
+fn bench_op_v8_global_scope(b: &mut Bencher) {
+  bench_op(b, BENCH_COUNT, "op_global_scope", 1, "op_global_scope('this is a reasonably long string that we would like to get the length of!');");
 }
 
 fn bench_op_bigint(b: &mut Bencher) {
@@ -527,14 +457,11 @@ benchmark_group!(
   bench_op_void,
   bench_op_void_2x,
   bench_op_void_nofast,
-  bench_op_void_no_side_effects,
-  bench_op_void_nofast_no_side_effects,
   bench_op_void_metrics,
   bench_op_void_nofast_metrics,
   bench_op_u32,
   bench_op_option_u32,
   bench_op_string_bytestring,
-  bench_op_string_bytestring_no_side_effects,
   bench_op_string,
   bench_op_string_large_1000,
   bench_op_string_large_1000000,
@@ -547,6 +474,8 @@ benchmark_group!(
   bench_op_v8_local,
   bench_op_v8_local_scope,
   bench_op_v8_local_nofast,
+  bench_op_v8_global,
+  bench_op_v8_global_scope,
   bench_op_bigint,
   bench_op_bigint_return,
   bench_op_v8_scope,

@@ -1,4 +1,4 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 "use strict";
 
 ((window) => {
@@ -15,7 +15,7 @@
     ObjectHasOwn,
     setQueueMicrotask,
     SafeMap,
-    SafeWeakMap,
+    Set,
     StringPrototypeSlice,
     Symbol,
     SymbolFor,
@@ -47,12 +47,9 @@
     op_encode,
     op_encode_binary_string,
     op_eval_context,
-    op_structured_clone,
     op_event_loop_has_more_work,
-    op_get_extras_binding_object,
     op_get_promise_details,
     op_get_proxy_details,
-    op_get_ext_import_meta_proto,
     op_has_tick_scheduled,
     op_lazy_load_esm,
     op_memory_usage,
@@ -72,6 +69,7 @@
     op_timer_cancel,
     op_timer_queue,
     op_timer_queue_system,
+    op_timer_queue_immediate,
     op_timer_ref,
     op_timer_unref,
     op_unref_op,
@@ -111,15 +109,11 @@
     op_is_weak_set,
   } = ops;
 
-  const {
-    getContinuationPreservedEmbedderData,
-    setContinuationPreservedEmbedderData,
-  } = op_get_extras_binding_object();
-
   // core/infra collaborative code
   delete window.__infra;
 
   __initializeCoreMethods(
+    eventLoopTick,
     submitLeakTrace,
   );
 
@@ -140,10 +134,11 @@
 
   let unhandledPromiseRejectionHandler = () => false;
   let timerDepth = 0;
+  let timersRunning = false;
+  const cancelledTimers = new Set();
 
   const macrotaskCallbacks = [];
   const nextTickCallbacks = [];
-  const immediateCallbacks = [];
 
   function setMacrotaskCallback(cb) {
     ArrayPrototypePush(macrotaskCallbacks, cb);
@@ -153,26 +148,19 @@
     ArrayPrototypePush(nextTickCallbacks, cb);
   }
 
-  function setImmediateCallback(cb) {
-    ArrayPrototypePush(immediateCallbacks, cb);
-  }
-
-  // Phase 2: Resolve completed async ops. Called from Rust with flat args:
-  // (promiseId, isOk, res, promiseId, isOk, res, ...)
-  function __resolveOps() {
-    for (let i = 0; i < arguments.length; i += 3) {
+  // This function has variable number of arguments. The last argument describes
+  // if there's a "next tick" scheduled by the Node.js compat layer. Arguments
+  // before last are alternating integers and any values that describe the
+  // responses of async ops.
+  function eventLoopTick() {
+    // First respond to all pending ops.
+    for (let i = 0; i < arguments.length - 3; i += 2) {
       const promiseId = arguments[i];
-      const isOk = arguments[i + 1];
-      const res = arguments[i + 2];
-      __resolvePromise(promiseId, res, isOk);
+      const res = arguments[i + 1];
+      __resolvePromise(promiseId, res);
     }
-  }
-
-  // Phase 5: Drain nextTick queue and macrotask queue.
-  // Called from Rust. hasTickScheduled indicates if nextTick was scheduled.
-  function __drainNextTickAndMacrotasks(hasTickScheduled) {
     // Drain nextTick queue if there's a tick scheduled.
-    if (hasTickScheduled) {
+    if (arguments[arguments.length - 1]) {
       for (let i = 0; i < nextTickCallbacks.length; i++) {
         nextTickCallbacks[i]();
       }
@@ -180,7 +168,7 @@
       op_run_microtasks();
     }
 
-    // Drain macrotask queue.
+    // Finally drain macrotask queue.
     for (let i = 0; i < macrotaskCallbacks.length; i++) {
       const cb = macrotaskCallbacks[i];
       while (true) {
@@ -200,48 +188,41 @@
         }
       }
     }
-  }
 
-  // Phase 2: Handle unhandled promise rejections.
-  // Called from Rust with a flat array: [promise, reason, context, promise, reason, context, ...]
-  function __handleRejections() {
-    for (let i = 0; i < arguments.length; i += 3) {
-      // Restore the async context that was active when the promise was
-      // rejected, so that AsyncLocalStorage.getStore() works correctly
-      // inside unhandledrejection handlers (matching Node.js behavior).
-      const prevContext = getAsyncContext();
-      setAsyncContext(arguments[i + 2]);
-      try {
+    const timers = arguments[arguments.length - 2];
+    if (timers) {
+      timersRunning = true;
+      for (let i = 0; i < timers.length; i += 3) {
+        timerDepth = timers[i];
+        const id = timers[i + 1];
+        if (cancelledTimers.has(id)) {
+          continue;
+        }
+        try {
+          const f = timers[i + 2];
+          f.call(window);
+        } catch (e) {
+          reportExceptionCallback(e);
+        }
+        op_run_microtasks();
+      }
+      timersRunning = false;
+      timerDepth = 0;
+      cancelledTimers.clear();
+    }
+
+    // If we have any rejections for this tick, attempt to process them
+    const rejections = arguments[arguments.length - 3];
+    if (rejections) {
+      for (let i = 0; i < rejections.length; i += 2) {
         const handled = unhandledPromiseRejectionHandler(
-          arguments[i],
-          arguments[i + 1],
+          rejections[i],
+          rejections[i + 1],
         );
         if (!handled) {
-          const err = arguments[i + 1];
+          const err = rejections[i + 1];
           op_dispatch_exception(err, true);
         }
-      } finally {
-        setAsyncContext(prevContext);
-      }
-    }
-  }
-
-  // Set timer depth before each timer callback (called from Rust).
-  function __setTimerDepth(depth) {
-    timerDepth = depth;
-  }
-
-  // Report an exception (called from Rust for timer callback errors).
-  function __reportException(e) {
-    reportExceptionCallback(e);
-  }
-
-  function runImmediateCallbacks() {
-    for (let i = 0; i < immediateCallbacks.length; i++) {
-      try {
-        immediateCallbacks[i]();
-      } catch (e) {
-        reportExceptionCallback(e);
       }
     }
   }
@@ -270,6 +251,24 @@
 
   function resources() {
     return ObjectFromEntries(op_resources());
+  }
+
+  function metrics() {
+    // TODO(mmastrac): we should replace this with a newer API
+    return {
+      opsDispatched: 0,
+      opsDispatchedSync: 0,
+      opsDispatchedAsync: 0,
+      opsDispatchedAsyncUnref: 0,
+      opsCompleted: 0,
+      opsCompletedSync: 0,
+      opsCompletedAsync: 0,
+      opsCompletedAsyncUnref: 0,
+      bytesSentControl: 0,
+      bytesSentData: 0,
+      bytesReceived: 0,
+      ops: {},
+    };
   }
 
   let reportExceptionCallback = (error) => {
@@ -307,36 +306,27 @@
     });
   }
 
-  // Some "extensions" rely on "BadResource", "Interrupted", "NotCapable"
-  // errors in the JS code (eg. "deno_net") so they are provided in "Deno.core"
-  // but later reexported on "Deno.errors"
+  // Some "extensions" rely on "BadResource" and "Interrupted" errors in the
+  // JS code (eg. "deno_net") so they are provided in "Deno.core" but later
+  // reexported on "Deno.errors"
   class BadResource extends Error {
-    constructor(msg, options) {
-      super(msg, options);
+    constructor(msg) {
+      super(msg);
       this.name = "BadResource";
     }
   }
   const BadResourcePrototype = BadResource.prototype;
 
   class Interrupted extends Error {
-    constructor(msg, options) {
-      super(msg, options);
+    constructor(msg) {
+      super(msg);
       this.name = "Interrupted";
     }
   }
   const InterruptedPrototype = Interrupted.prototype;
 
-  class NotCapable extends Error {
-    constructor(msg, options) {
-      super(msg, options);
-      this.name = "NotCapable";
-    }
-  }
-  const NotCapablePrototype = NotCapable.prototype;
-
   registerErrorClass("BadResource", BadResource);
   registerErrorClass("Interrupted", Interrupted);
-  registerErrorClass("NotCapable", NotCapable);
 
   const promiseHooks = [
     [], // init
@@ -435,14 +425,6 @@
   }
 
   const hostObjectBrand = SymbolFor("Deno.core.hostObject");
-  const transferableResources = {};
-  const registerTransferableResource = (name, send, receive) => {
-    if (transferableResources[name]) {
-      throw new Error(`${name} is already registered`);
-    }
-    transferableResources[name] = { send, receive };
-  };
-  const getTransferableResource = (name) => transferableResources[name];
 
   // A helper function that will bind our own console implementation
   // with default implementation of Console from V8. This will cause
@@ -496,11 +478,6 @@
       op_print(`${consoleStringify(...args)}\n`, false);
     };
   }
-
-  // Default impl of contextual logging
-  op_get_ext_import_meta_proto().log = function internalLog(level, ...args) {
-    console.error(`[${level.toUpperCase()}]`, ...args);
-  };
 
   const consoleStringify = (...args) => args.map(consoleStringifyArg).join(" ");
 
@@ -622,65 +599,16 @@
     };
   }
 
-  const getAsyncContext = getContinuationPreservedEmbedderData;
-  const setAsyncContext = setContinuationPreservedEmbedderData;
-
-  function scopeAsyncContext(ctx) {
-    const old = getAsyncContext();
-    setAsyncContext(ctx);
-    return {
-      __proto__: null,
-      [Symbol.dispose]() {
-        setAsyncContext(old);
-      },
-    };
-  }
-
-  let asyncVariableCounter = 0;
-  class AsyncVariable {
-    #id = asyncVariableCounter++;
-    #data = new SafeWeakMap();
-
-    enter(value) {
-      const previousContextMapping = getAsyncContext();
-      const entry = { id: this.#id };
-      const asyncContextMapping = {
-        __proto__: null,
-        ...previousContextMapping,
-        [this.#id]: entry,
-      };
-      this.#data.set(entry, value);
-      setAsyncContext(asyncContextMapping);
-      return previousContextMapping;
-    }
-
-    get() {
-      const current = getAsyncContext();
-      const entry = current?.[this.#id];
-      if (entry) {
-        return this.#data.get(entry);
-      }
-      return undefined;
-    }
-  }
-
   // Extra Deno.core.* exports
   const core = ObjectAssign(globalThis.Deno.core, {
     internalRidSymbol: Symbol("Deno.internal.rid"),
-    internalFdSymbol: Symbol("Deno.internal.fd"),
     resources,
-    __resolveOps,
-    __drainNextTickAndMacrotasks,
-    __handleRejections,
-    __setTimerDepth,
-    __reportException,
-    runImmediateCallbacks,
+    metrics,
+    eventLoopTick,
     BadResource,
     BadResourcePrototype,
     Interrupted,
     InterruptedPrototype,
-    NotCapable,
-    NotCapablePrototype,
     refOpPromise,
     unrefOpPromise,
     setReportExceptionCallback,
@@ -711,20 +639,14 @@
       op_leak_tracing_get(0, promise[promiseIdSymbol]),
     setMacrotaskCallback,
     setNextTickCallback,
-    setImmediateCallback,
     runMicrotasks: () => op_run_microtasks(),
     hasTickScheduled: () => op_has_tick_scheduled(),
     setHasTickScheduled: (bool) => op_set_has_tick_scheduled(bool),
     evalContext: (
       source,
       specifier,
-      hostDefinedOptions,
     ) => {
-      const [result, error] = op_eval_context(
-        source,
-        specifier,
-        hostDefinedOptions,
-      );
+      const [result, error] = op_eval_context(source, specifier);
       if (error) {
         const { 0: thrown, 1: isNativeError, 2: isCompileError } = error;
         return [
@@ -739,13 +661,9 @@
       return [result, null];
     },
     hostObjectBrand,
-    registerTransferableResource,
-    getTransferableResource,
     encode: (text) => op_encode(text),
     encodeBinaryString: (buffer) => op_encode_binary_string(buffer),
     decode: (buffer) => op_decode(buffer),
-    structuredClone: (value, deserializers) =>
-      op_structured_clone(value, deserializers),
     serialize: (
       value,
       options,
@@ -764,7 +682,6 @@
         buffer,
         options?.hostObjects,
         options?.transferredArrayBuffers,
-        options?.deserializers,
         options?.forStorage ?? false,
       );
     },
@@ -825,7 +742,11 @@
     // TODO(mmastrac): Hook up associatedOp to tracing
     queueSystemTimer: (_associatedOp, repeat, timeout, task) =>
       op_timer_queue_system(repeat, timeout, task),
+    queueImmediate: (task) => op_timer_queue_immediate(task),
     cancelTimer: (id) => {
+      if (timersRunning) {
+        cancelledTimers.add(id);
+      }
       op_timer_cancel(id);
     },
     refTimer: (id) => op_timer_ref(id),
@@ -842,10 +763,6 @@
     propNonEnumerableLazyLoaded,
     createLazyLoader,
     createCancelHandle: () => op_cancel_handle(),
-    getAsyncContext,
-    setAsyncContext,
-    scopeAsyncContext,
-    AsyncVariable,
   });
 
   const internals = {};

@@ -1,9 +1,5 @@
-#!/usr/bin/env -S deno run --quiet -RWE --allow-run
-// Copyright 2018-2025 the Deno authors. MIT license.
-import { $ } from "@deno/rust-automation";
+#!/usr/bin/env -S deno run --quiet --allow-read --allow-write --allow-run --allow-env
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
+import { main } from "./check.ts";
 
-if (Deno.args[0] == "--check") {
-  await $`deno run -A npm:dprint@0.47.6 check`;
-} else {
-  await $`deno run -A npm:dprint@0.47.6 fmt`;
-}
+await main("format", Deno.args[0]);

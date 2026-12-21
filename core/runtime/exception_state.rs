@@ -1,10 +1,10 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
-use crate::error::JsError;
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 use crate::error::exception_to_err_result;
+use anyhow::Error;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 #[derive(Default)]
 pub(crate) struct ExceptionState {
@@ -12,21 +12,16 @@ pub(crate) struct ExceptionState {
   // flimsy. Try to poll it similarly to `pending_promise_rejections`.
   dispatched_exception: Cell<Option<v8::Global<v8::Value>>>,
   dispatched_exception_is_promise: Cell<bool>,
-  #[allow(clippy::type_complexity)]
-  pub(crate) pending_promise_rejections: RefCell<
-    VecDeque<(
-      v8::Global<v8::Promise>,
-      v8::Global<v8::Value>,
-      v8::Global<v8::Value>,
-    )>,
-  >,
+  pub(crate) pending_promise_rejections:
+    RefCell<VecDeque<(v8::Global<v8::Promise>, v8::Global<v8::Value>)>>,
   pub(crate) pending_handled_promise_rejections:
     RefCell<VecDeque<(v8::Global<v8::Promise>, v8::Global<v8::Value>)>>,
   pub(crate) js_build_custom_error_cb:
-    RefCell<Option<v8::Global<v8::Function>>>,
+    RefCell<Option<Rc<v8::Global<v8::Function>>>>,
   pub(crate) js_handled_promise_rejection_cb:
     RefCell<Option<v8::Global<v8::Function>>>,
-  pub(crate) js_format_exception_cb: RefCell<Option<v8::Global<v8::Function>>>,
+  pub(crate) js_format_exception_cb:
+    RefCell<Option<Rc<v8::Global<v8::Function>>>>,
 }
 
 impl ExceptionState {
@@ -74,8 +69,8 @@ impl ExceptionState {
   /// the runtime is shut down), returns it from here. If not, returns `Ok`.
   pub(crate) fn check_exception_condition(
     &self,
-    scope: &mut v8::PinScope,
-  ) -> Result<(), Box<JsError>> {
+    scope: &mut v8::HandleScope,
+  ) -> Result<(), Error> {
     if self.has_dispatched_exception() {
       let undefined = v8::undefined(scope);
       exception_to_err_result(
@@ -93,9 +88,9 @@ impl ExceptionState {
     self.dispatched_exception_is_promise.get()
   }
 
-  pub(crate) fn get_dispatched_exception_as_local<'s, 'i>(
+  pub(crate) fn get_dispatched_exception_as_local<'s>(
     &self,
-    scope: &mut v8::PinScope<'s, 'i>,
+    scope: &mut v8::HandleScope<'s>,
   ) -> Option<v8::Local<'s, v8::Value>> {
     // SAFETY: we limit access to this cell to this method only
     unsafe {
@@ -115,16 +110,16 @@ impl ExceptionState {
   /// Notes from ECMAScript's `HostPromiseRejectionTracker` operation:
   ///
   /// - HostPromiseRejectionTracker is called with the operation argument set to "reject" when a promise is rejected
-  ///   without any handlers, or "handle" when a handler is added to a previously rejected promise for the first time.
+  /// without any handlers, or "handle" when a handler is added to a previously rejected promise for the first time.
   /// - Host environments can use this operation to track promise rejections without causing abrupt completion.
   /// - Implementations may notify developers of unhandled rejections and invalidate notifications if new handlers are attached.
   /// - If operation is "handle", an implementation should not hold a reference to promise in a way that would
-  ///   interfere with garbage collection.
+  /// interfere with garbage collection.
   /// - An implementation may hold a reference to promise if operation is "reject", since it is expected that rejections
-  ///   will be rare and not on hot code paths.
-  pub fn track_promise_rejection<'s, 'i>(
+  /// will be rare and not on hot code paths.
+  pub fn track_promise_rejection(
     &self,
-    scope: &mut v8::PinScope<'s, 'i>,
+    scope: &mut v8::HandleScope,
     promise: v8::Local<v8::Promise>,
     event: v8::PromiseRejectEvent,
     rejection_value: Option<v8::Local<v8::Value>>,
@@ -135,13 +130,10 @@ impl ExceptionState {
       PromiseRejectWithNoHandler => {
         let error = rejection_value.unwrap();
         let error_global = v8::Global::new(scope, error);
-        let async_context = scope.get_continuation_preserved_embedder_data();
-        let async_context_global = v8::Global::new(scope, async_context);
-        self.pending_promise_rejections.borrow_mut().push_back((
-          promise_global,
-          error_global,
-          async_context_global,
-        ));
+        self
+          .pending_promise_rejections
+          .borrow_mut()
+          .push_back((promise_global, error_global));
       }
       PromiseHandlerAddedAfterReject => {
         // The code has until the event loop yields to attach a handler and avoid an unhandled rejection
@@ -150,7 +142,7 @@ impl ExceptionState {
         // and we need to fire a rejectionhandled event.
         let mut rejections = self.pending_promise_rejections.borrow_mut();
         let previous_len = rejections.len();
-        rejections.retain(|(key, _, _)| key != &promise_global);
+        rejections.retain(|(key, _)| key != &promise_global);
         if rejections.len() == previous_len {
           // Don't hold the lock while we go back into v8
           drop(rejections);
