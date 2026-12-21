@@ -1,7 +1,4 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
-use super::SnapshotStoreDataStore;
-use super::SnapshottedData;
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 use super::bindings;
 use super::bindings::create_exports_for_ops_virtual_module;
 use super::bindings::watch_promise;
@@ -12,40 +9,27 @@ use super::setup;
 use super::snapshot;
 use super::stats::RuntimeActivityStatsFactory;
 use super::v8_static_strings::*;
-use crate::Extension;
-use crate::ExtensionArguments;
-use crate::ExtensionFileSource;
-use crate::ExtensionFileSourceCode;
-use crate::FastStaticString;
-use crate::FastString;
-use crate::ModuleCodeString;
-use crate::NoopModuleLoader;
-use crate::OpMetadata;
-use crate::OpMetricsEvent;
-use crate::OpStackTraceCallback;
-use crate::OpState;
+use super::SnapshotStoreDataStore;
+use super::SnapshottedData;
 use crate::ascii_str;
 use crate::ascii_str_include;
-use crate::cppgc::FunctionTemplateData;
-use crate::error::CoreError;
-use crate::error::CoreErrorKind;
-use crate::error::CoreModuleExecuteError;
-use crate::error::CoreModuleParseError;
-use crate::error::ExtensionLazyInitCountMismatchError;
-use crate::error::ExtensionLazyInitOrderMismatchError;
-use crate::error::JsError;
 use crate::error::exception_to_err_result;
+use crate::error::AnyError;
+use crate::error::GetErrorClassFn;
+use crate::error::JsError;
 use crate::extension_set;
 use crate::extension_set::LoadedSources;
 use crate::extensions::GlobalObjectMiddlewareFn;
 use crate::extensions::GlobalTemplateMiddlewareFn;
+use crate::include_js_files;
 use crate::inspector::JsRuntimeInspector;
 use crate::module_specifier::ModuleSpecifier;
+use crate::modules::default_import_meta_resolve_cb;
 use crate::modules::CustomModuleEvaluationCb;
 use crate::modules::EvalContextCodeCacheReadyCb;
 use crate::modules::EvalContextGetCodeCacheCb;
-use crate::modules::ExtCodeCache;
 use crate::modules::ExtModuleLoader;
+use crate::modules::ImportMetaResolveCallback;
 use crate::modules::IntoModuleCodeString;
 use crate::modules::IntoModuleName;
 use crate::modules::ModuleId;
@@ -54,23 +38,36 @@ use crate::modules::ModuleMap;
 use crate::modules::ModuleName;
 use crate::modules::RequestedModuleType;
 use crate::modules::ValidateImportAttributesCb;
-use crate::modules::script_origin;
-use crate::ops_metrics::OpMetricsFactoryFn;
 use crate::ops_metrics::dispatch_metrics_async;
+use crate::ops_metrics::OpMetricsFactoryFn;
 use crate::runtime::ContextState;
 use crate::runtime::JsRealm;
 use crate::runtime::OpDriverImpl;
-use crate::runtime::jsrealm;
 use crate::source_map::SourceMapData;
+use crate::source_map::SourceMapGetter;
 use crate::source_map::SourceMapper;
 use crate::stats::RuntimeActivityType;
-use deno_error::JsErrorBox;
-use futures::FutureExt;
+use crate::Extension;
+use crate::ExtensionFileSource;
+use crate::ExtensionFileSourceCode;
+use crate::FastStaticString;
+use crate::FastString;
+use crate::FeatureChecker;
+use crate::ModuleCodeString;
+use crate::NoopModuleLoader;
+use crate::OpMetadata;
+use crate::OpMetricsEvent;
+use crate::OpState;
+use anyhow::anyhow;
+use anyhow::bail;
+use anyhow::Context as _;
+use anyhow::Error;
+use futures::future::poll_fn;
 use futures::task::AtomicWaker;
+use futures::Future;
+use futures::FutureExt;
 use smallvec::SmallVec;
 use std::any::Any;
-use std::future::Future;
-use std::future::poll_fn;
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -87,6 +84,7 @@ use std::sync::Mutex;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
+use v8::Isolate;
 
 pub type WaitForInspectorDisconnectCallback = Box<dyn Fn()>;
 const STATE_DATA_OFFSET: u32 = 0;
@@ -95,11 +93,12 @@ pub type ExtensionTranspiler =
   dyn Fn(
     ModuleName,
     ModuleCodeString,
-  ) -> Result<(ModuleCodeString, Option<SourceMapData>), JsErrorBox>;
+  ) -> Result<(ModuleCodeString, Option<SourceMapData>), AnyError>;
 
 /// Objects that need to live as long as the isolate
 #[derive(Default)]
 pub(crate) struct IsolateAllocations {
+  pub(crate) external_refs: Option<Box<v8::ExternalReferences>>,
   pub(crate) externalized_sources: Box<[v8::OneByteConst]>,
   pub(crate) original_sources: Box<[FastString]>,
   pub(crate) near_heap_limit_callback_data:
@@ -144,7 +143,7 @@ impl<T> DerefMut for ManuallyDropRc<T> {
 /// control dropping more closely here using ManuallyDrop.
 pub(crate) struct InnerIsolateState {
   will_snapshot: bool,
-  extensions: Vec<&'static str>,
+  extension_count: usize,
   op_count: usize,
   source_count: usize,
   addl_refs_count: usize,
@@ -189,17 +188,16 @@ impl InnerIsolateState {
 
   pub fn prepare_for_snapshot(mut self) -> v8::OwnedIsolate {
     self.cleanup();
-
     // SAFETY: We're copying out of self and then immediately forgetting self
-    unsafe {
-      ManuallyDrop::drop(&mut self.state.0);
-
-      let isolate = ManuallyDrop::take(&mut self.v8_isolate);
-
-      std::mem::forget(self);
-
-      isolate
-    }
+    let (state, isolate) = unsafe {
+      (
+        ManuallyDrop::take(&mut self.state.0),
+        ManuallyDrop::take(&mut self.v8_isolate),
+      )
+    };
+    std::mem::forget(self);
+    drop(state);
+    isolate
   }
 }
 
@@ -209,7 +207,6 @@ impl Drop for InnerIsolateState {
     // SAFETY: We gotta drop these
     unsafe {
       ManuallyDrop::drop(&mut self.state.0);
-
       if self.will_snapshot {
         // Create the snapshot and just drop it.
         #[allow(clippy::print_stderr)]
@@ -257,7 +254,7 @@ impl InitMode {
 
 #[derive(Default)]
 struct PromiseFuture {
-  resolved: Cell<Option<Result<v8::Global<v8::Value>, Box<JsError>>>>,
+  resolved: Cell<Option<Result<v8::Global<v8::Value>, Error>>>,
   waker: Cell<Option<Waker>>,
 }
 
@@ -265,7 +262,7 @@ struct PromiseFuture {
 struct RcPromiseFuture(Rc<PromiseFuture>);
 
 impl RcPromiseFuture {
-  pub fn new(res: Result<v8::Global<v8::Value>, Box<JsError>>) -> Self {
+  pub fn new(res: Result<v8::Global<v8::Value>, Error>) -> Self {
     Self(Rc::new(PromiseFuture {
       resolved: Some(res).into(),
       ..Default::default()
@@ -274,16 +271,14 @@ impl RcPromiseFuture {
 }
 
 impl Future for RcPromiseFuture {
-  type Output = Result<v8::Global<v8::Value>, Box<JsError>>;
-
+  type Output = Result<v8::Global<v8::Value>, Error>;
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    match this.0.resolved.take() {
-      Some(resolved) => Poll::Ready(resolved),
-      _ => {
-        this.0.waker.set(Some(cx.waker().clone()));
-        Poll::Pending
-      }
+    if let Some(resolved) = this.0.resolved.take() {
+      Poll::Ready(resolved)
+    } else {
+      this.0.waker.set(Some(cx.waker().clone()));
+      Poll::Pending
     }
   }
 }
@@ -313,16 +308,15 @@ pub(crate) static CONTEXT_SETUP_SOURCES: [InternalSourceFile; 2] = [
 
 /// These files are executed when we start setting up extensions. They rely
 /// on ops being already fully set up.
-pub(crate) static BUILTIN_SOURCES: [InternalSourceFile; 1] =
-  [internal_source_file!("01_core.js")];
+pub(crate) static BUILTIN_SOURCES: [InternalSourceFile; 2] = [
+  internal_source_file!("01_core.js"),
+  internal_source_file!("02_error.js"),
+];
 
 /// Executed after `BUILTIN_SOURCES` are executed. Provides a thin ES module
 /// that exports `core`, `internals` and `primordials` objects.
 pub(crate) static BUILTIN_ES_MODULES: [ExtensionFileSource; 1] =
-  [ExtensionFileSource::new(
-    "ext:core/mod.js",
-    ascii_str_include!("../mod.js"),
-  )];
+  include_js_files!(core "mod.js",);
 
 /// We have `ext:core/ops` and `ext:core/mod.js` that are always provided.
 #[cfg(test)]
@@ -413,7 +407,7 @@ pub type CompiledWasmModuleStore = CrossIsolateStore<v8::CompiledWasmModule>;
 /// Internal state for JsRuntime which is stored in one of v8::Isolate's
 /// embedder slots.
 pub struct JsRuntimeState {
-  pub(crate) source_mapper: Rc<RefCell<SourceMapper>>,
+  pub(crate) source_mapper: RefCell<SourceMapper<Rc<dyn SourceMapGetter>>>,
   pub(crate) op_state: Rc<RefCell<OpState>>,
   pub(crate) shared_array_buffer_store: Option<SharedArrayBufferStore>,
   pub(crate) compiled_wasm_module_store: Option<CompiledWasmModuleStore>,
@@ -421,31 +415,31 @@ pub struct JsRuntimeState {
     Option<WaitForInspectorDisconnectCallback>,
   pub(crate) validate_import_attributes_cb: Option<ValidateImportAttributesCb>,
   pub(crate) custom_module_evaluation_cb: Option<CustomModuleEvaluationCb>,
-  pub(crate) eval_context_get_code_cache_cb:
-    RefCell<Option<EvalContextGetCodeCacheCb>>,
+  pub(crate) eval_context_get_code_cache_cb: Option<EvalContextGetCodeCacheCb>,
   pub(crate) eval_context_code_cache_ready_cb:
-    RefCell<Option<EvalContextCodeCacheReadyCb>>,
+    Option<EvalContextCodeCacheReadyCb>,
   pub(crate) cppgc_template: RefCell<Option<v8::Global<v8::FunctionTemplate>>>,
-  pub(crate) function_templates: Rc<RefCell<FunctionTemplateData>>,
-  pub(crate) callsite_prototype: RefCell<Option<v8::Global<v8::Object>>>,
   waker: Arc<AtomicWaker>,
   /// Accessed through [`JsRuntimeState::with_inspector`].
-  inspector: RefCell<Option<Rc<JsRuntimeInspector>>>,
+  inspector: RefCell<Option<Rc<RefCell<JsRuntimeInspector>>>>,
   has_inspector: Cell<bool>,
-  lazy_extensions: Vec<&'static str>,
 }
 
 #[derive(Default)]
 pub struct RuntimeOptions {
+  /// Source map reference for errors.
+  pub source_map_getter: Option<Rc<dyn SourceMapGetter>>,
+
+  /// Allows to map error type to a string "class" used to represent
+  /// error in JavaScript.
+  pub get_error_class_fn: Option<GetErrorClassFn>,
+
   /// Implementation of `ModuleLoader` which will be
   /// called when V8 requests to load ES modules in the main realm.
   ///
   /// If not provided runtime will error if code being
   /// executed tries to load modules.
   pub module_loader: Option<Rc<dyn ModuleLoader>>,
-
-  /// If specified, enables V8 code cache for extension code.
-  pub extension_code_cache: Option<Rc<dyn ExtCodeCache>>,
 
   /// If specified, transpiles extensions before loading.
   pub extension_transpiler: Option<Rc<ExtensionTranspiler>>,
@@ -501,15 +495,15 @@ pub struct RuntimeOptions {
   /// situation - like disconnecting when program finishes running.
   pub is_main: bool,
 
-  /// Worker ID for inspector context naming (e.g., "worker [1]", "worker [2]").
-  /// Only used when `is_main` is false. Starts at 1.
-  pub worker_id: Option<u32>,
-
   #[cfg(any(test, feature = "unsafe_runtime_options"))]
   /// Should this isolate expose the v8 natives (eg: %OptimizeFunctionOnNextCall) and
   /// GC control functions (`gc()`)? WARNING: This should not be used for production code as
   /// this may expose the runtime to security vulnerabilities.
   pub unsafe_expose_natives_and_gc: bool,
+
+  /// An optional instance of `FeatureChecker`. If one is not provided, the
+  /// default instance will be created that has no features enabled.
+  pub feature_checker: Option<Arc<FeatureChecker>>,
 
   /// A callback that can be used to validate import attributes received at
   /// the import site. If no callback is provided, all attributes are allowed.
@@ -520,6 +514,12 @@ pub struct RuntimeOptions {
   /// To signal validation failure, users should throw an V8 exception inside
   /// the callback.
   pub validate_import_attributes_cb: Option<ValidateImportAttributesCb>,
+
+  /// A callback that can be used to customize behavior of
+  /// `import.meta.resolve()` API. If no callback is provided, a default one
+  /// is used. The default callback returns value of
+  /// `RuntimeOptions::module_loader::resolve()` call.
+  pub import_meta_resolve_callback: Option<ImportMetaResolveCallback>,
 
   /// A callback that is called when the event loop has no more work to do,
   /// but there are active, non-blocking inspector session (eg. Chrome
@@ -538,11 +538,6 @@ pub struct RuntimeOptions {
   /// through evalContext.
   pub eval_context_code_cache_cbs:
     Option<(EvalContextGetCodeCacheCb, EvalContextCodeCacheReadyCb)>,
-
-  /// A callback to specify how stack traces should be used when an op is
-  /// annotated with `stack_trace` attribute. Use wisely, as it's very expensive
-  /// to collect stack traces on each op invocation.
-  pub maybe_op_stack_trace_callback: Option<OpStackTraceCallback>,
 }
 
 impl RuntimeOptions {
@@ -582,17 +577,6 @@ pub struct CreateRealmOptions {
   pub module_loader: Option<Rc<dyn ModuleLoader>>,
 }
 
-#[macro_export]
-macro_rules! scope {
-  ($scope: ident, $self: expr) => {
-    let context = $self.main_context();
-    let isolate = &mut *$self.v8_isolate();
-    $crate::v8::scope!($scope, isolate);
-    let context = $crate::v8::Local::new($scope, context);
-    let $scope = &mut $crate::v8::ContextScope::new($scope, context);
-  };
-}
-
 impl JsRuntime {
   /// Explicitly initalizes the V8 platform using the passed platform. This
   /// should only be called once per process. Further calls will be silently
@@ -624,17 +608,14 @@ impl JsRuntime {
     match Self::try_new(options) {
       Ok(runtime) => runtime,
       Err(err) => {
-        panic!(
-          "Failed to initialize a JsRuntime: {}",
-          err.print_with_cause()
-        );
+        panic!("Failed to initialize a JsRuntime: {:?}", err);
       }
     }
   }
 
   /// Only constructor, configuration is done through `options`.
   /// Returns an error if the runtime cannot be initialized.
-  pub fn try_new(mut options: RuntimeOptions) -> Result<JsRuntime, CoreError> {
+  pub fn try_new(mut options: RuntimeOptions) -> Result<JsRuntime, Error> {
     setup::init_v8(
       options.v8_platform.take(),
       cfg!(test),
@@ -660,7 +641,7 @@ impl JsRuntime {
     state.op_state.clone()
   }
 
-  pub(crate) fn has_more_work(scope: &mut v8::PinScope) -> bool {
+  pub(crate) fn has_more_work(scope: &mut v8::HandleScope) -> bool {
     EventLoopPendingState::new_from_scope(scope).is_pending()
   }
 
@@ -680,56 +661,27 @@ impl JsRuntime {
   fn new_inner(
     mut options: RuntimeOptions,
     will_snapshot: bool,
-  ) -> Result<JsRuntime, CoreError> {
+  ) -> Result<JsRuntime, Error> {
     let init_mode = InitMode::from_options(&options);
     let mut extensions = std::mem::take(&mut options.extensions);
     let mut isolate_allocations = IsolateAllocations::default();
 
-    let enable_stack_trace_in_ops =
-      options.maybe_op_stack_trace_callback.is_some();
-
     // First let's create an `OpState` and contribute to it from extensions...
-    let mut op_state = OpState::new(options.maybe_op_stack_trace_callback);
-    let unrefed_ops = op_state.unrefed_ops.clone();
-
-    let lazy_extensions =
-      extension_set::setup_op_state(&mut op_state, &mut extensions);
+    let mut op_state = OpState::new(options.feature_checker.take());
+    extension_set::setup_op_state(&mut op_state, &mut extensions);
 
     // Load the sources and source maps
     let mut files_loaded = Vec::with_capacity(128);
-    let loader = options
-      .module_loader
-      .unwrap_or_else(|| Rc::new(NoopModuleLoader));
-
-    let mut source_mapper = SourceMapper::new(loader.clone());
-
-    let (maybe_startup_snapshot, mut sidecar_data) = options
-      .startup_snapshot
-      .take()
-      .map(snapshot::deconstruct)
-      .unzip();
-
-    let mut sources = extension_set::into_sources_and_source_maps(
+    let mut source_mapper: SourceMapper<Rc<dyn SourceMapGetter>> =
+      SourceMapper::new(options.source_map_getter);
+    let mut sources = extension_set::into_sources(
       options.extension_transpiler.as_deref(),
       &extensions,
-      sidecar_data.as_ref().map(|s| &*s.snapshot_data.extensions),
+      &mut source_mapper,
       |source| {
         mark_as_loaded_from_fs_during_snapshot(&mut files_loaded, &source.code)
       },
     )?;
-
-    for loaded_source in sources
-      .js
-      .iter()
-      .chain(sources.esm.iter())
-      .chain(sources.lazy_esm.iter())
-      .filter(|s| s.maybe_source_map.is_some())
-    {
-      source_mapper.add_ext_source_map(
-        loaded_source.specifier.try_clone().unwrap(),
-        loaded_source.maybe_source_map.clone().unwrap(),
-      );
-    }
 
     // ...now let's set up ` JsRuntimeState`, we'll need to set some fields
     // later, after `JsRuntime` is all set up...
@@ -741,7 +693,7 @@ impl JsRuntime {
         .map(|cbs| (Some(cbs.0), Some(cbs.1)))
         .unwrap_or_default();
     let state_rc = Rc::new(JsRuntimeState {
-      source_mapper: Rc::new(RefCell::new(source_mapper)),
+      source_mapper: RefCell::new(source_mapper),
       shared_array_buffer_store: options.shared_array_buffer_store,
       compiled_wasm_module_store: options.compiled_wasm_module_store,
       wait_for_inspector_disconnect_callback: options
@@ -749,38 +701,31 @@ impl JsRuntime {
       op_state: op_state.clone(),
       validate_import_attributes_cb: options.validate_import_attributes_cb,
       custom_module_evaluation_cb: options.custom_module_evaluation_cb,
-      eval_context_get_code_cache_cb: RefCell::new(
-        eval_context_get_code_cache_cb,
-      ),
-      eval_context_code_cache_ready_cb: RefCell::new(
-        eval_context_set_code_cache_cb,
-      ),
+      eval_context_get_code_cache_cb,
+      eval_context_code_cache_ready_cb: eval_context_set_code_cache_cb,
       waker,
       // Some fields are initialized later after isolate is created
       inspector: None.into(),
       has_inspector: false.into(),
       cppgc_template: None.into(),
-      function_templates: Default::default(),
-      callsite_prototype: None.into(),
-      lazy_extensions,
     });
 
     // ...now we're moving on to ops; set them up, create `OpCtx` for each op
     // and get ready to actually create V8 isolate...
-    let (op_decls, mut op_method_decls) =
+    let op_decls =
       extension_set::init_ops(crate::ops_builtin::BUILTIN_OPS, &mut extensions);
 
     let op_driver = Rc::new(OpDriverImpl::default());
     let op_metrics_factory_fn = options.op_metrics_factory_fn.take();
+    let get_error_class_fn = options.get_error_class_fn.unwrap_or(&|_| "Error");
 
-    let (mut op_ctxs, methods_ctx_offset) = extension_set::create_op_ctxs(
+    let mut op_ctxs = extension_set::create_op_ctxs(
       op_decls,
-      &mut op_method_decls,
       op_metrics_factory_fn,
       op_driver.clone(),
       op_state.clone(),
       state_rc.clone(),
-      enable_stack_trace_in_ops,
+      get_error_class_fn,
     );
 
     // ...ops are now almost fully set up; let's create a V8 isolate...
@@ -791,10 +736,16 @@ impl JsRuntime {
     ) = extension_set::get_middlewares_and_external_refs(&mut extensions);
 
     // Capture the extension, op and source counts
-    let extensions = extensions.iter().map(|e| e.name).collect();
+    let extension_count = extensions.len();
     let op_count = op_ctxs.len();
     let source_count = sources.len();
     let addl_refs_count = additional_references.len();
+
+    let (maybe_startup_snapshot, mut sidecar_data) = options
+      .startup_snapshot
+      .take()
+      .map(snapshot::deconstruct)
+      .unzip();
 
     let ops_in_snapshot = sidecar_data
       .as_ref()
@@ -814,40 +765,51 @@ impl JsRuntime {
       isolate_allocations.original_sources,
     ) = bindings::externalize_sources(&mut sources, snapshot_sources);
 
-    let external_references = bindings::create_external_references(
-      &op_ctxs,
-      &additional_references,
-      &isolate_allocations.externalized_sources,
-      ops_in_snapshot,
-      sources_in_snapshot,
-    );
+    isolate_allocations.external_refs =
+      Some(Box::new(bindings::create_external_references(
+        &op_ctxs,
+        &additional_references,
+        &isolate_allocations.externalized_sources,
+        ops_in_snapshot,
+        sources_in_snapshot,
+      )));
+
+    let external_refs: &v8::ExternalReferences =
+      isolate_allocations.external_refs.as_ref().unwrap().as_ref();
+    // SAFETY: We attach external_refs to IsolateAllocations which will live as long as the isolate
+    let external_refs_static = unsafe { std::mem::transmute(external_refs) };
 
     let has_snapshot = maybe_startup_snapshot.is_some();
     let mut isolate = setup::create_isolate(
       will_snapshot,
       options.create_params.take(),
       maybe_startup_snapshot,
-      external_references.into(),
+      external_refs_static,
     );
 
-    let isolate_ptr = unsafe { isolate.as_raw_isolate_ptr() };
     // ...isolate is fully set up, we can forward its pointer to the ops to finish
     // their' setup...
     for op_ctx in op_ctxs.iter_mut() {
-      op_ctx.isolate = isolate_ptr;
+      op_ctx.isolate = isolate.as_mut() as *mut Isolate;
     }
 
+    // TODO(Bartlomieju): this can be simplified
+    let isolate_ptr = setup::create_isolate_ptr();
+    // SAFETY: this is first use of `isolate_ptr` so we are sure we're
+    // not overwriting an existing pointer.
+    isolate = unsafe {
+      isolate_ptr.write(isolate);
+      isolate_ptr.read()
+    };
     op_state.borrow_mut().put(isolate_ptr);
 
     // ...once ops and isolate are set up, we can create a `ContextState`...
     let context_state = Rc::new(ContextState::new(
       op_driver.clone(),
       isolate_ptr,
+      options.get_error_class_fn.unwrap_or(&|_| "Error"),
       op_ctxs,
-      op_method_decls,
-      methods_ctx_offset,
       op_state.borrow().external_ops_tracker.clone(),
-      unrefed_ops,
     ));
 
     // TODO(bartlomieju): factor out
@@ -866,7 +828,7 @@ impl JsRuntime {
     // ...and with `ContextState` available we can set up V8 context...
     let mut snapshotted_data = None;
     let main_context = {
-      v8::scope!(let scope, &mut isolate);
+      let scope = &mut v8::HandleScope::new(&mut isolate);
 
       let cppgc_template = crate::cppgc::make_cppgc_template(scope);
       state_rc
@@ -891,145 +853,106 @@ impl JsRuntime {
       v8::Global::new(scope, context)
     };
 
-    let main_realm = {
-      v8::scope_with_context!(context_scope, &mut isolate, &main_context);
-      let scope = context_scope;
-      let context = v8::Local::new(scope, &main_context);
+    let mut context_scope: v8::HandleScope =
+      v8::HandleScope::with_context(&mut isolate, &main_context);
+    let scope = &mut context_scope;
+    let context = v8::Local::new(scope, &main_context);
 
-      let callsite_prototype = crate::error::make_callsite_prototype(scope);
-      state_rc
-        .callsite_prototype
-        .borrow_mut()
-        .replace(v8::Global::new(scope, callsite_prototype));
-
-      // ...followed by creation of `Deno.core` namespace, as well as internal
-      // infrastructure to provide JavaScript bindings for ops...
-      if init_mode == InitMode::New {
-        bindings::initialize_deno_core_namespace(scope, context, init_mode);
-        bindings::initialize_primordials_and_infra(scope)?;
-      }
-      // If we're creating a new runtime or there are new ops to register
-      // set up JavaScript bindings for them.
-      if init_mode.needs_ops_bindings() {
-        bindings::initialize_deno_core_ops_bindings(
-          scope,
-          context,
-          &context_state.op_ctxs,
-          &context_state.op_method_decls,
-          methods_ctx_offset,
-          &mut state_rc.function_templates.borrow_mut(),
-        );
-      }
-
-      // SAFETY: Initialize the context state slot.
-      unsafe {
-        context.set_aligned_pointer_in_embedder_data(
-          super::jsrealm::CONTEXT_STATE_SLOT_INDEX,
-          Rc::into_raw(context_state.clone()) as *mut c_void,
-        );
-      }
-
-      let inspector = if options.inspector {
-        Some(JsRuntimeInspector::new(
-          isolate_ptr,
-          scope,
-          context,
-          options.is_main,
-          options.worker_id,
-        ))
-      } else {
-        None
-      };
-
-      // ...now that JavaScript bindings to ops are available we can deserialize
-      // modules stored in the snapshot (because they depend on the ops and external
-      // references must match properly) and recreate a module map...
-      let exception_state = context_state.exception_state.clone();
-      let module_map = Rc::new(ModuleMap::new(
-        loader,
-        state_rc.source_mapper.clone(),
-        exception_state.clone(),
-        will_snapshot,
-      ));
-
-      if let Some((snapshotted_data, mut data_store)) = snapshotted_data {
-        *exception_state.js_handled_promise_rejection_cb.borrow_mut() =
-          snapshotted_data
-            .js_handled_promise_rejection_cb
-            .map(|cb| data_store.get(scope, cb));
-        module_map.update_with_snapshotted_data(
-          scope,
-          &mut data_store,
-          snapshotted_data.module_map_data,
-        );
-
-        if let Some(index) = snapshotted_data.ext_import_meta_proto {
-          *context_state.ext_import_meta_proto.borrow_mut() =
-            Some(data_store.get(scope, index));
-        }
-
-        state_rc
-          .function_templates
-          .borrow_mut()
-          .update_with_snapshotted_data(
-            scope,
-            &mut data_store,
-            snapshotted_data.function_templates_data,
-          );
-
-        let mut mapper = state_rc.source_mapper.borrow_mut();
-        for (key, map) in snapshotted_data.ext_source_maps {
-          mapper.add_ext_source_map(ModuleName::from_static(key), map.into());
-        }
-      }
-
-      if context_state.ext_import_meta_proto.borrow().is_none() {
-        let null = v8::null(scope);
-        let obj = v8::Object::with_prototype_and_properties(
-          scope,
-          null.into(),
-          &[],
-          &[],
-        );
-        *context_state.ext_import_meta_proto.borrow_mut() =
-          Some(v8::Global::new(scope, obj));
-      }
-
-      // SAFETY: Set the module map slot in the context
-      unsafe {
-        context.set_aligned_pointer_in_embedder_data(
-          super::jsrealm::MODULE_MAP_SLOT_INDEX,
-          Rc::into_raw(module_map.clone()) as *mut c_void,
-        );
-      }
-
-      // ...we are ready to create a "realm" for the context...
-      let main_realm = {
-        let main_realm = JsRealmInner::new(
-          context_state,
-          main_context,
-          module_map.clone(),
-          state_rc.function_templates.clone(),
-        );
-        // TODO(bartlomieju): why is this done in here? Maybe we can hoist it out?
-        state_rc.has_inspector.set(inspector.is_some());
-        *state_rc.inspector.borrow_mut() = inspector;
-        main_realm
-      };
-      let main_realm = JsRealm::new(main_realm);
-      scope.set_data(
-        STATE_DATA_OFFSET,
-        Rc::into_raw(state_rc.clone()) as *mut c_void,
+    // ...followed by creation of `Deno.core` namespace, as well as internal
+    // infrastructure to provide JavaScript bindings for ops...
+    if init_mode == InitMode::New {
+      bindings::initialize_deno_core_namespace(scope, context, init_mode);
+      bindings::initialize_primordials_and_infra(scope)?;
+    }
+    // If we're creating a new runtime or there are new ops to register
+    // set up JavaScript bindings for them.
+    if init_mode.needs_ops_bindings() {
+      bindings::initialize_deno_core_ops_bindings(
+        scope,
+        context,
+        &context_state.op_ctxs,
       );
+    }
+
+    // SAFETY: Initialize the context state slot.
+    unsafe {
+      context.set_aligned_pointer_in_embedder_data(
+        super::jsrealm::CONTEXT_STATE_SLOT_INDEX,
+        Rc::into_raw(context_state.clone()) as *mut c_void,
+      );
+    }
+
+    let inspector = if options.inspector {
+      Some(JsRuntimeInspector::new(scope, context, options.is_main))
+    } else {
+      None
+    };
+
+    // ...now that JavaScript bindings to ops are available we can deserialize
+    // modules stored in the snapshot (because they depend on the ops and external
+    // references must match properly) and recreate a module map...
+    let loader = options
+      .module_loader
+      .unwrap_or_else(|| Rc::new(NoopModuleLoader));
+    let import_meta_resolve_cb = options
+      .import_meta_resolve_callback
+      .unwrap_or_else(|| Box::new(default_import_meta_resolve_cb));
+    let exception_state = context_state.exception_state.clone();
+    let module_map = Rc::new(ModuleMap::new(
+      loader,
+      exception_state.clone(),
+      import_meta_resolve_cb,
+      will_snapshot,
+    ));
+
+    if let Some((snapshotted_data, mut data_store)) = snapshotted_data {
+      *exception_state.js_handled_promise_rejection_cb.borrow_mut() =
+        snapshotted_data
+          .js_handled_promise_rejection_cb
+          .map(|cb| data_store.get(scope, cb));
+      module_map.update_with_snapshotted_data(
+        scope,
+        &mut data_store,
+        snapshotted_data.module_map_data,
+      );
+
+      let mut mapper = state_rc.source_mapper.borrow_mut();
+      for (key, map) in snapshotted_data.ext_source_maps {
+        mapper.ext_source_maps.insert(key, map.into());
+      }
+    }
+
+    // SAFETY: Set the module map slot in the context
+    unsafe {
+      context.set_aligned_pointer_in_embedder_data(
+        super::jsrealm::MODULE_MAP_SLOT_INDEX,
+        Rc::into_raw(module_map.clone()) as *mut c_void,
+      );
+    }
+
+    // ...we are ready to create a "realm" for the context...
+    let main_realm = {
+      let main_realm =
+        JsRealmInner::new(context_state, main_context, module_map.clone());
+      // TODO(bartlomieju): why is this done in here? Maybe we can hoist it out?
+      state_rc.has_inspector.set(inspector.is_some());
+      *state_rc.inspector.borrow_mut() = inspector;
       main_realm
     };
+    let main_realm = JsRealm::new(main_realm);
+    scope.set_data(
+      STATE_DATA_OFFSET,
+      Rc::into_raw(state_rc.clone()) as *mut c_void,
+    );
+
+    drop(context_scope);
 
     // ...which allows us to create the `JsRuntime` instance...
     let mut js_runtime = JsRuntime {
       inner: InnerIsolateState {
         will_snapshot,
+        extension_count,
         op_count,
-        extensions,
         source_count,
         addl_refs_count,
         main_realm: ManuallyDrop::new(main_realm),
@@ -1072,12 +995,7 @@ impl JsRuntime {
 
       js_runtime.store_js_callbacks(&realm, will_snapshot);
 
-      js_runtime.init_extension_js(
-        &realm,
-        &module_map,
-        sources,
-        options.extension_code_cache,
-      )?;
+      js_runtime.init_extension_js(&realm, &module_map, sources)?;
     }
 
     if will_snapshot {
@@ -1088,75 +1006,9 @@ impl JsRuntime {
     Ok(js_runtime)
   }
 
-  /// If extensions were initialized with `lazy_init`, they need to be
-  /// fully initialized with this method.
-  pub fn lazy_init_extensions(
-    &self,
-    ext_args: Vec<ExtensionArguments>,
-  ) -> Result<(), CoreError> {
-    if ext_args.len() != self.inner.state.lazy_extensions.len() {
-      return Err(
-        CoreErrorKind::ExtensionLazyInitCountMismatch(
-          ExtensionLazyInitCountMismatchError {
-            lazy_init_extensions_len: self.inner.state.lazy_extensions.len(),
-            arguments_len: ext_args.len(),
-          },
-        )
-        .into_box(),
-      );
-    }
-
-    let mut state = self.inner.state.op_state.borrow_mut();
-
-    for (mut args, expected_name) in ext_args
-      .into_iter()
-      .zip(self.inner.state.lazy_extensions.iter())
-    {
-      if args.name != *expected_name {
-        return Err(
-          CoreErrorKind::ExtensionLazyInitOrderMismatch(
-            ExtensionLazyInitOrderMismatchError {
-              expected: expected_name,
-              actual: args.name,
-            },
-          )
-          .into_box(),
-        );
-      }
-
-      let Some(f) = args.op_state_fn.take() else {
-        continue;
-      };
-
-      f(&mut state);
-    }
-
-    Ok(())
-  }
-
-  pub fn set_eval_context_code_cache_cbs(
-    &self,
-    eval_context_code_cache_cbs: Option<(
-      EvalContextGetCodeCacheCb,
-      EvalContextCodeCacheReadyCb,
-    )>,
-  ) {
-    let (eval_context_get_code_cache_cb, eval_context_set_code_cache_cb) =
-      eval_context_code_cache_cbs
-        .map(|cbs| (Some(cbs.0), Some(cbs.1)))
-        .unwrap_or_default();
-    *self.inner.state.eval_context_get_code_cache_cb.borrow_mut() =
-      eval_context_get_code_cache_cb;
-    *self
-      .inner
-      .state
-      .eval_context_code_cache_ready_cb
-      .borrow_mut() = eval_context_set_code_cache_cb;
-  }
-
   #[cfg(test)]
   #[inline]
-  pub(crate) fn module_map(&self) -> Rc<ModuleMap> {
+  pub(crate) fn module_map(&mut self) -> Rc<ModuleMap> {
     self.inner.main_realm.0.module_map()
   }
 
@@ -1176,17 +1028,17 @@ impl JsRuntime {
   }
 
   #[inline]
-  fn v8_isolate_ptr(&mut self) -> v8::UnsafeRawIsolatePtr {
-    unsafe { self.inner.v8_isolate.as_raw_isolate_ptr() }
+  fn v8_isolate_ptr(&mut self) -> *mut v8::Isolate {
+    &mut **self.inner.v8_isolate as _
   }
 
   #[inline]
-  pub fn inspector(&self) -> Rc<JsRuntimeInspector> {
+  pub fn inspector(&mut self) -> Rc<RefCell<JsRuntimeInspector>> {
     self.inner.state.inspector()
   }
 
   #[inline]
-  pub fn wait_for_inspector_disconnect(&self) {
+  pub fn wait_for_inspector_disconnect(&mut self) {
     if let Some(callback) = self
       .inner
       .state
@@ -1210,6 +1062,29 @@ impl JsRuntime {
     &self.files_loaded_from_fs_during_snapshot
   }
 
+  #[inline]
+  pub fn handle_scope(&mut self) -> v8::HandleScope {
+    let isolate = &mut self.inner.v8_isolate;
+    self.inner.main_realm.handle_scope(isolate)
+  }
+
+  #[inline(always)]
+  /// Create a scope on the stack with the given context
+  fn with_context_scope<'s, T>(
+    isolate: *mut v8::Isolate,
+    context: *mut v8::Context,
+    f: impl FnOnce(&mut v8::HandleScope<'s>) -> T,
+  ) -> T {
+    // SAFETY: We know this isolate is valid and non-null at this time
+    let mut isolate_scope =
+      v8::HandleScope::new(unsafe { isolate.as_mut().unwrap_unchecked() });
+    // SAFETY: We know the context is valid and non-null at this time, and that a Local and pointer share the
+    // same representation
+    let context = unsafe { std::mem::transmute(context) };
+    let mut scope = v8::ContextScope::new(&mut isolate_scope, context);
+    f(&mut scope)
+  }
+
   /// Create a synthetic module - `ext:core/ops` - that exports all ops registered
   /// with the runtime.
   fn execute_virtual_ops_module(
@@ -1217,23 +1092,23 @@ impl JsRuntime {
     context_global: &v8::Global<v8::Context>,
     module_map: Rc<ModuleMap>,
   ) {
-    scope!(scope, self);
+    let scope = &mut self.handle_scope();
     let context_local = v8::Local::new(scope, context_global);
     let context_state = JsRealm::state_from_scope(scope);
     let global = context_local.global(scope);
     let synthetic_module_exports = create_exports_for_ops_virtual_module(
       &context_state.op_ctxs,
-      &context_state.op_method_decls,
-      context_state.methods_ctx_offset,
       scope,
       global,
     );
-    let mod_id = module_map.new_synthetic_module(
-      scope,
-      VIRTUAL_OPS_MODULE_NAME,
-      crate::ModuleType::JavaScript,
-      synthetic_module_exports,
-    );
+    let mod_id = module_map
+      .new_synthetic_module(
+        scope,
+        VIRTUAL_OPS_MODULE_NAME,
+        crate::ModuleType::JavaScript,
+        synthetic_module_exports,
+      )
+      .unwrap();
     module_map.mod_evaluate_sync(scope, mod_id).unwrap();
   }
 
@@ -1245,22 +1120,24 @@ impl JsRuntime {
   /// some of this code already relies on certain ops being available.
   fn execute_builtin_sources(
     &mut self,
-    _realm: &JsRealm,
+    realm: &JsRealm,
     module_map: &Rc<ModuleMap>,
     files_loaded: &mut Vec<&'static str>,
-  ) -> Result<(), CoreError> {
-    scope!(scope, self);
+  ) -> Result<(), Error> {
+    let scope = &mut realm.handle_scope(self.v8_isolate());
 
     for source_file in &BUILTIN_SOURCES {
-      let name = source_file.specifier.v8_string(scope).unwrap();
-      let source = source_file.source.v8_string(scope).unwrap();
+      let name = source_file.specifier.v8_string(scope);
+      let source = source_file.source.v8_string(scope);
 
-      let origin = script_origin(scope, name, false, None);
+      let origin = bindings::script_origin(scope, name);
       let script = v8::Script::compile(scope, source, Some(&origin))
-        .ok_or(CoreModuleParseError(source_file.specifier))?;
-      script
-        .run(scope)
-        .ok_or(CoreModuleExecuteError(source_file.specifier))?;
+        .with_context(|| {
+          format!("Failed to parse {}", source_file.specifier)
+        })?;
+      script.run(scope).with_context(|| {
+        format!("Failed to execute {}", source_file.specifier)
+      })?;
     }
 
     for file_source in &BUILTIN_ES_MODULES {
@@ -1282,8 +1159,7 @@ impl JsRuntime {
     realm: &JsRealm,
     module_map: &Rc<ModuleMap>,
     loaded_sources: LoadedSources,
-    ext_code_cache: Option<Rc<dyn ExtCodeCache>>,
-  ) -> Result<(), CoreError> {
+  ) -> Result<(), Error> {
     // First, add all the lazy ESM
     for source in loaded_sources.lazy_esm {
       module_map.add_lazy_loaded_esm_source(source.specifier, source.code);
@@ -1301,44 +1177,19 @@ impl JsRuntime {
       modules.push(ModuleSpecifier::parse(&esm.specifier).unwrap());
       sources.push((esm.specifier, esm.code));
     }
-    let ext_loader =
-      Rc::new(ExtModuleLoader::new(sources, ext_code_cache.clone()));
+    let ext_loader = Rc::new(ExtModuleLoader::new(sources)?);
     *module_map.loader.borrow_mut() = ext_loader.clone();
 
     // Next, load the extension modules as side modules (but do not execute them)
     for module in modules {
-      // eprintln!("loading module: {module}");
       realm
-        .load_side_es_module_from_code(self.v8_isolate(), module.into(), None)
+        .load_side_es_module_from_code(self.v8_isolate(), &module, None)
         .await?;
     }
 
     // Execute extension scripts
     for source in loaded_sources.js {
-      match &ext_code_cache {
-        Some(ext_code_cache) => {
-          let specifier = ModuleSpecifier::parse(&source.specifier)?;
-          realm.execute_script_with_cache(
-            self.v8_isolate(),
-            specifier,
-            source.code,
-            &|specifier, code| {
-              ext_code_cache.get_code_cache_info(specifier, code, false)
-            },
-            &|specifier, hash, code_cache| {
-              ext_code_cache
-                .code_cache_ready(specifier, hash, code_cache, false)
-            },
-          )?;
-        }
-        _ => {
-          realm.execute_script(
-            self.v8_isolate(),
-            source.specifier,
-            source.code,
-          )?;
-        }
-      }
+      realm.execute_script(self.v8_isolate(), source.specifier, source.code)?;
     }
 
     // ...then execute all entry points
@@ -1346,29 +1197,26 @@ impl JsRuntime {
       let Some(mod_id) =
         module_map.get_id(&specifier, RequestedModuleType::None)
       else {
-        return Err(
-          CoreErrorKind::MissingFromModuleMap(specifier.to_string()).into_box(),
-        );
+        bail!("{} not present in the module map", specifier);
       };
 
       let isolate = self.v8_isolate();
-      jsrealm::context_scope!(scope, realm, isolate);
+      let scope = &mut realm.handle_scope(isolate);
       module_map.mod_evaluate_sync(scope, mod_id)?;
-      let mut cx = Context::from_waker(Waker::noop());
-      // poll once so code cache is populated. the `ExtCodeCache` trait is sync, so
-      // the `CodeCacheReady` futures will always finish on the first poll.
-      let _ = module_map.poll_progress(&mut cx, scope);
     }
 
     #[cfg(debug_assertions)]
     {
-      jsrealm::context_scope!(scope, realm, self.v8_isolate());
-      module_map.check_all_modules_evaluated(scope)?;
+      let mut scope = realm.handle_scope(self.v8_isolate());
+      module_map.check_all_modules_evaluated(&mut scope)?;
     }
 
     let module_map = realm.0.module_map();
     *module_map.loader.borrow_mut() = loader;
-    ext_loader.finalize()?;
+    Rc::try_unwrap(ext_loader)
+      .map_err(drop)
+      .unwrap()
+      .finalize()?;
 
     Ok(())
   }
@@ -1379,26 +1227,24 @@ impl JsRuntime {
     realm: &JsRealm,
     module_map: &Rc<ModuleMap>,
     loaded_sources: LoadedSources,
-    ext_code_cache: Option<Rc<dyn ExtCodeCache>>,
-  ) -> Result<(), CoreError> {
+  ) -> Result<(), Error> {
     futures::executor::block_on(self.init_extension_js_inner(
       realm,
       module_map,
       loaded_sources,
-      ext_code_cache,
     ))?;
 
     Ok(())
   }
 
-  pub fn eval<'s, 'i, T>(
-    scope: &mut v8::PinScope<'s, 'i>,
+  pub fn eval<'s, T>(
+    scope: &mut v8::HandleScope<'s>,
     code: &str,
   ) -> Option<v8::Local<'s, T>>
   where
     v8::Local<'s, T>: TryFrom<v8::Local<'s, v8::Value>, Error = v8::DataError>,
   {
-    v8::escapable_handle_scope!(let scope, scope);
+    let scope = &mut v8::EscapableHandleScope::new(scope);
     let source = v8::String::new(scope, code).unwrap();
     let script = v8::Script::compile(scope, source, None).unwrap();
     let v = script.run(scope)?;
@@ -1408,51 +1254,23 @@ impl JsRuntime {
   /// Grab and store JavaScript bindings to callbacks necessary for the
   /// JsRuntime to operate properly.
   fn store_js_callbacks(&mut self, realm: &JsRealm, will_snapshot: bool) {
-    let (
-      resolve_ops_cb,
-      drain_next_tick_and_macrotasks_cb,
-      handle_rejections_cb,
-      set_timer_depth_cb,
-      report_exception_cb,
-      build_custom_error_cb,
-      run_immediate_callbacks_cb,
-      wasm_instance_fn,
-    ) = {
-      scope!(scope, self);
+    let (event_loop_tick_cb, build_custom_error_cb, wasm_instantiate_fn) = {
+      let scope = &mut realm.handle_scope(self.v8_isolate());
       let context = realm.context();
       let context_local = v8::Local::new(scope, context);
       let global = context_local.global(scope);
+      // TODO(bartlomieju): these probably could be captured from main realm so we don't have to
+      // look up them again?
       let deno_obj: v8::Local<v8::Object> =
         bindings::get(scope, global, DENO, "Deno");
       let core_obj: v8::Local<v8::Object> =
         bindings::get(scope, deno_obj, CORE, "Deno.core");
 
-      let resolve_ops_cb: v8::Local<v8::Function> =
-        bindings::get(scope, core_obj, RESOLVE_OPS, "Deno.core.__resolveOps");
-      let drain_next_tick_and_macrotasks_cb: v8::Local<v8::Function> =
-        bindings::get(
-          scope,
-          core_obj,
-          DRAIN_NEXT_TICK_AND_MACROTASKS,
-          "Deno.core.__drainNextTickAndMacrotasks",
-        );
-      let handle_rejections_cb: v8::Local<v8::Function> = bindings::get(
+      let event_loop_tick_cb: v8::Local<v8::Function> = bindings::get(
         scope,
         core_obj,
-        HANDLE_REJECTIONS,
-        "Deno.core.__handleRejections",
-      );
-      let set_timer_depth_cb: v8::Local<v8::Function> = bindings::get(
-        scope,
-        core_obj,
-        SET_TIMER_DEPTH,
-        "Deno.core.__setTimerDepth",
-      );
-      let report_exception_cb: v8::Local<v8::Function> = bindings::get(
-        scope,
-        core_obj,
-        REPORT_EXCEPTION,
-        "Deno.core.__reportException",
+        EVENT_LOOP_TICK,
+        "Deno.core.eventLoopTick",
       );
       let build_custom_error_cb: v8::Local<v8::Function> = bindings::get(
         scope,
@@ -1460,107 +1278,57 @@ impl JsRuntime {
         BUILD_CUSTOM_ERROR,
         "Deno.core.buildCustomError",
       );
-      let run_immediate_callbacks_cb: v8::Local<v8::Function> = bindings::get(
-        scope,
-        core_obj,
-        RUN_IMMEDIATE_CALLBACKS,
-        "Deno.core.runImmediateCallbacks",
-      );
 
-      let mut wasm_instance_fn = None;
+      let mut wasm_instantiate_fn = None;
       if !will_snapshot {
-        let key = WEBASSEMBLY.v8_string(scope).unwrap();
+        let key = WEBASSEMBLY.v8_string(scope);
         if let Some(web_assembly_obj_value) = global.get(scope, key.into()) {
+          // NOTE(bartlomieju): This is still fallible, because in some V8 modes
+          // WebAssembly namespace is not available (eg. `--jitless`).
           let maybe_web_assembly_object =
             TryInto::<v8::Local<v8::Object>>::try_into(web_assembly_obj_value);
           if let Ok(web_assembly_object) = maybe_web_assembly_object {
-            wasm_instance_fn = Some(bindings::get::<v8::Local<v8::Function>>(
-              scope,
-              web_assembly_object,
-              INSTANCE,
-              "WebAssembly.Instance",
-            ));
+            wasm_instantiate_fn =
+              Some(bindings::get::<v8::Local<v8::Function>>(
+                scope,
+                web_assembly_object,
+                INSTANTIATE,
+                "WebAssembly.instantiate",
+              ));
           }
         }
       }
 
       (
-        v8::Global::new(scope, resolve_ops_cb),
-        v8::Global::new(scope, drain_next_tick_and_macrotasks_cb),
-        v8::Global::new(scope, handle_rejections_cb),
-        v8::Global::new(scope, set_timer_depth_cb),
-        v8::Global::new(scope, report_exception_cb),
+        v8::Global::new(scope, event_loop_tick_cb),
         v8::Global::new(scope, build_custom_error_cb),
-        v8::Global::new(scope, run_immediate_callbacks_cb),
-        wasm_instance_fn.map(|f| v8::Global::new(scope, f)),
+        wasm_instantiate_fn.map(|f| v8::Global::new(scope, f)),
       )
     };
 
     // Put global handles in the realm's ContextState
     let state_rc = realm.0.state();
     state_rc
-      .js_resolve_ops_cb
+      .js_event_loop_tick_cb
       .borrow_mut()
-      .replace(resolve_ops_cb);
-    state_rc
-      .js_drain_next_tick_and_macrotasks_cb
-      .borrow_mut()
-      .replace(drain_next_tick_and_macrotasks_cb);
-    state_rc
-      .js_handle_rejections_cb
-      .borrow_mut()
-      .replace(handle_rejections_cb);
-    state_rc
-      .js_set_timer_depth_cb
-      .borrow_mut()
-      .replace(set_timer_depth_cb);
-    state_rc
-      .js_report_exception_cb
-      .borrow_mut()
-      .replace(report_exception_cb);
+      .replace(Rc::new(event_loop_tick_cb));
     state_rc
       .exception_state
       .js_build_custom_error_cb
       .borrow_mut()
-      .replace(build_custom_error_cb);
-    state_rc
-      .run_immediate_callbacks_cb
-      .borrow_mut()
-      .replace(run_immediate_callbacks_cb);
-    if let Some(wasm_instance_fn) = wasm_instance_fn {
+      .replace(Rc::new(build_custom_error_cb));
+    if let Some(wasm_instantiate_fn) = wasm_instantiate_fn {
       state_rc
-        .wasm_instance_fn
+        .wasm_instantiate_fn
         .borrow_mut()
-        .replace(wasm_instance_fn);
+        .replace(Rc::new(wasm_instantiate_fn));
     }
   }
 
   /// Returns the runtime's op state, which can be used to maintain ops
   /// and access resources between op calls.
-  pub fn op_state(&self) -> Rc<RefCell<OpState>> {
+  pub fn op_state(&mut self) -> Rc<RefCell<OpState>> {
     self.inner.state.op_state.clone()
-  }
-
-  /// Register a `uv_loop_t` with the runtime so that its event loop phases
-  /// (timers, I/O, idle, prepare, check, close) are driven by
-  /// `poll_event_loop`.
-  ///
-  /// The v8::Context pointer is stored in `loop_.data` at the start of each
-  /// event loop tick so that libuv-style callbacks can retrieve it.
-  ///
-  /// # Safety
-  /// `loop_ptr` must be a valid, initialized `uv_loop_t` pointer that
-  /// outlives the runtime.
-  pub unsafe fn register_uv_loop(
-    &mut self,
-    loop_ptr: *mut crate::uv_compat::uv_loop_t,
-  ) {
-    let context_state = &self.inner.main_realm.0.context_state;
-    let inner_ptr =
-      unsafe { crate::uv_compat::uv_loop_get_inner_ptr(loop_ptr) };
-    let uv_inner = inner_ptr as *const crate::uv_compat::UvLoopInner;
-    context_state.uv_loop_inner.set(Some(uv_inner));
-    context_state.uv_loop_ptr.set(Some(loop_ptr));
   }
 
   /// Returns the runtime's op names, ordered by OpId.
@@ -1573,8 +1341,7 @@ impl JsRuntime {
   /// the global scope by default, and it is possible to maintain local JS state and invoke
   /// this method multiple times.
   ///
-  /// `name` may be any type that implements the internal [`IntoModuleName`] trait.
-  /// It can be a filepath or any other string, but it is required to be 7-bit ASCII, eg.
+  /// `name` can be a filepath or any other string, but it is required to be 7-bit ASCII, eg.
   ///
   ///   - "/some/file/path.js"
   ///   - "<anon>"
@@ -1586,15 +1353,17 @@ impl JsRuntime {
   /// it is highly recommended that embedders use the [`ascii_str!`] to generate the fastest version
   /// of strings for v8 to handle. If the strings are not static, you may also pass a [`String`]
   /// generated by the [`format!`] macro.
+  ///
+  /// `Error` can usually be downcast to `JsError`.
   pub fn execute_script(
     &mut self,
-    name: impl IntoModuleName,
+    name: &'static str,
     source_code: impl IntoModuleCodeString,
-  ) -> Result<v8::Global<v8::Value>, Box<JsError>> {
+  ) -> Result<v8::Global<v8::Value>, Error> {
     let isolate = &mut self.inner.v8_isolate;
     self.inner.main_realm.execute_script(
       isolate,
-      name.into_module_name(),
+      FastString::from_static(name),
       source_code.into_module_code(),
     )
   }
@@ -1609,8 +1378,7 @@ impl JsRuntime {
   pub fn call(
     &mut self,
     function: &v8::Global<v8::Function>,
-  ) -> impl Future<Output = Result<v8::Global<v8::Value>, Box<JsError>>> + use<>
-  {
+  ) -> impl Future<Output = Result<v8::Global<v8::Value>, Error>> {
     self.call_with_args(function, &[])
   }
 
@@ -1622,10 +1390,9 @@ impl JsRuntime {
   /// The event loop must be polled seperately for this future to resolve. If the event loop
   /// is not polled, the future will never make progress.
   pub fn scoped_call(
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     function: &v8::Global<v8::Function>,
-  ) -> impl Future<Output = Result<v8::Global<v8::Value>, Box<JsError>>> + use<>
-  {
+  ) -> impl Future<Output = Result<v8::Global<v8::Value>, Error>> {
     Self::scoped_call_with_args(scope, function, &[])
   }
 
@@ -1640,9 +1407,8 @@ impl JsRuntime {
     &mut self,
     function: &v8::Global<v8::Function>,
     args: &[v8::Global<v8::Value>],
-  ) -> impl Future<Output = Result<v8::Global<v8::Value>, Box<JsError>>> + use<>
-  {
-    scope!(scope, self);
+  ) -> impl Future<Output = Result<v8::Global<v8::Value>, Error>> {
+    let scope = &mut self.handle_scope();
     Self::scoped_call_with_args(scope, function, args)
   }
 
@@ -1654,12 +1420,11 @@ impl JsRuntime {
   /// The event loop must be polled seperately for this future to resolve. If the event loop
   /// is not polled, the future will never make progress.
   pub fn scoped_call_with_args(
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     function: &v8::Global<v8::Function>,
     args: &[v8::Global<v8::Value>],
-  ) -> impl Future<Output = Result<v8::Global<v8::Value>, Box<JsError>>> + use<>
-  {
-    v8::tc_scope!(let scope, scope);
+  ) -> impl Future<Output = Result<v8::Global<v8::Value>, Error>> {
+    let scope = &mut v8::TryCatch::new(scope);
     let cb = function.open(scope);
     let this = v8::undefined(scope).into();
     let promise = if args.is_empty() {
@@ -1700,7 +1465,7 @@ impl JsRuntime {
   pub async fn call_and_await(
     &mut self,
     function: &v8::Global<v8::Function>,
-  ) -> Result<v8::Global<v8::Value>, CoreError> {
+  ) -> Result<v8::Global<v8::Value>, Error> {
     let call = self.call(function);
     self
       .with_event_loop_promise(call, PollEventLoopOptions::default())
@@ -1715,7 +1480,7 @@ impl JsRuntime {
     &mut self,
     function: &v8::Global<v8::Function>,
     args: &[v8::Global<v8::Value>],
-  ) -> Result<v8::Global<v8::Value>, CoreError> {
+  ) -> Result<v8::Global<v8::Value>, Error> {
     let call = self.call_with_args(function, args);
     self
       .with_event_loop_promise(call, PollEventLoopOptions::default())
@@ -1729,7 +1494,7 @@ impl JsRuntime {
   pub fn get_module_namespace(
     &mut self,
     module_id: ModuleId,
-  ) -> Result<v8::Global<v8::Object>, CoreError> {
+  ) -> Result<v8::Global<v8::Object>, Error> {
     let isolate = &mut self.inner.v8_isolate;
     self
       .inner
@@ -1774,9 +1539,9 @@ impl JsRuntime {
   }
 
   fn pump_v8_message_loop(
-    &self,
-    scope: &mut v8::PinScope,
-  ) -> Result<(), Box<JsError>> {
+    &mut self,
+    scope: &mut v8::HandleScope,
+  ) -> Result<(), Error> {
     while v8::Platform::pump_message_loop(
       &v8::V8::get_current_platform(),
       scope,
@@ -1785,8 +1550,7 @@ impl JsRuntime {
       // do nothing
     }
 
-    v8::tc_scope!(let tc_scope, scope);
-
+    let tc_scope = &mut v8::TryCatch::new(scope);
     tc_scope.perform_microtask_checkpoint();
     match tc_scope.exception() {
       None => Ok(()),
@@ -1803,9 +1567,7 @@ impl JsRuntime {
     }
 
     let context = self.main_context();
-    let isolate_ptr = unsafe { self.inner.v8_isolate.as_raw_isolate_ptr() };
-    v8::scope_with_context!(
-      scope,
+    let scope = &mut v8::HandleScope::with_context(
       self.inner.v8_isolate.as_mut(),
       context.clone(),
     );
@@ -1813,11 +1575,9 @@ impl JsRuntime {
 
     self.inner.state.has_inspector.set(true);
     **inspector = Some(JsRuntimeInspector::new(
-      isolate_ptr,
       scope,
       context,
       self.is_main_runtime,
-      None,
     ));
   }
 
@@ -1828,9 +1588,8 @@ impl JsRuntime {
   pub fn resolve(
     &mut self,
     promise: v8::Global<v8::Value>,
-  ) -> impl Future<Output = Result<v8::Global<v8::Value>, Box<JsError>>> + use<>
-  {
-    scope!(scope, self);
+  ) -> impl Future<Output = Result<v8::Global<v8::Value>, Error>> {
+    let scope = &mut self.handle_scope();
     Self::scoped_resolve(scope, promise)
   }
 
@@ -1839,10 +1598,9 @@ impl JsRuntime {
   /// This future resolves when either the value is resolved or the event loop runs to
   /// completion.
   pub fn scoped_resolve(
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     promise: v8::Global<v8::Value>,
-  ) -> impl Future<Output = Result<v8::Global<v8::Value>, Box<JsError>>> + use<>
-  {
+  ) -> impl Future<Output = Result<v8::Global<v8::Value>, Error>> {
     let promise = v8::Local::new(scope, promise);
     if !promise.is_promise() {
       return RcPromiseFuture::new(Ok(v8::Global::new(scope, promise)));
@@ -1859,7 +1617,7 @@ impl JsRuntime {
   pub async fn resolve_value(
     &mut self,
     global: v8::Global<v8::Value>,
-  ) -> Result<v8::Global<v8::Value>, CoreError> {
+  ) -> Result<v8::Global<v8::Value>, Error> {
     let resolve = self.resolve(global);
     self
       .with_event_loop_promise(resolve, PollEventLoopOptions::default())
@@ -1867,8 +1625,8 @@ impl JsRuntime {
   }
 
   /// Given a promise, returns a future that resolves when it does.
-  fn resolve_promise_inner<'s, 'i>(
-    scope: &mut v8::PinScope<'s, 'i>,
+  fn resolve_promise_inner<'s>(
+    scope: &mut v8::HandleScope<'s>,
     promise: v8::Local<'s, v8::Promise>,
   ) -> RcPromiseFuture {
     let future = RcPromiseFuture::default();
@@ -1893,25 +1651,25 @@ impl JsRuntime {
   ///  - there are no more pending dynamic imports
   ///  - there are no more pending ops
   ///  - there are no more active inspector sessions (only if
-  ///    `PollEventLoopOptions.wait_for_inspector` is set to true)
+  ///     `PollEventLoopOptions.wait_for_inspector` is set to true)
   pub async fn run_event_loop(
     &mut self,
     poll_options: PollEventLoopOptions,
-  ) -> Result<(), CoreError> {
+  ) -> Result<(), Error> {
     poll_fn(|cx| self.poll_event_loop(cx, poll_options)).await
   }
 
   /// A utility function that run provided future concurrently with the event loop.
   ///
   /// If the event loop resolves while polling the future, it return an error with the text
-  /// `Promise resolution is still pending but the event loop has already resolved`
+  /// `Promise resolution is still pending but the event loop has already resolved.`
   pub async fn with_event_loop_promise<'fut, T, E>(
     &mut self,
     mut fut: impl Future<Output = Result<T, E>> + Unpin + 'fut,
     poll_options: PollEventLoopOptions,
-  ) -> Result<T, CoreError>
+  ) -> Result<T, AnyError>
   where
-    CoreError: From<E>,
+    AnyError: From<E>,
   {
     // Manually implement tokio::select
     poll_fn(|cx| {
@@ -1923,13 +1681,10 @@ impl JsRuntime {
         if let Poll::Ready(t) = fut.poll_unpin(cx) {
           return Poll::Ready(t.map_err(|e| e.into()));
         }
-        return Poll::Ready(Err(
-          CoreErrorKind::PendingPromiseResolution.into_box(),
-        ));
+        return Poll::Ready(Err(anyhow!("Promise resolution is still pending but the event loop has already resolved.")));
       }
       Poll::Pending
-    })
-    .await
+    }).await
   }
 
   /// A utility function that run provided future concurrently with the event loop.
@@ -1942,11 +1697,14 @@ impl JsRuntime {
     &mut self,
     mut fut: impl Future<Output = Result<T, E>> + Unpin + 'fut,
     poll_options: PollEventLoopOptions,
-  ) -> Result<T, E> {
+  ) -> Result<T, AnyError>
+  where
+    AnyError: From<E>,
+  {
     // Manually implement tokio::select
     poll_fn(|cx| {
       if let Poll::Ready(t) = fut.poll_unpin(cx) {
-        return Poll::Ready(t);
+        return Poll::Ready(t.map_err(|e| e.into()));
       }
       if let Poll::Ready(t) = self.poll_event_loop(cx, poll_options) {
         // TODO(mmastrac): We need to ignore this error for things like the repl to behave as
@@ -1967,41 +1725,29 @@ impl JsRuntime {
     &mut self,
     cx: &mut Context,
     poll_options: PollEventLoopOptions,
-  ) -> Poll<Result<(), CoreError>> {
-    // SAFETY: We know this isolate is valid and non-null at this time
-    let mut isolate =
-      unsafe { v8::Isolate::from_raw_isolate_ptr(self.v8_isolate_ptr()) };
-    v8::scope!(let isolate_scope, &mut isolate);
-    let context =
-      v8::Local::new(isolate_scope, self.inner.main_realm.context());
-    let mut scope = v8::ContextScope::new(isolate_scope, context);
-    self.poll_event_loop_inner(cx, &mut scope, poll_options)
+  ) -> Poll<Result<(), Error>> {
+    let isolate = self.v8_isolate_ptr();
+    Self::with_context_scope(
+      isolate,
+      self.inner.main_realm.context_ptr(),
+      move |scope| self.poll_event_loop_inner(cx, scope, poll_options),
+    )
   }
 
-  /// Phase-based event loop tick, loosely following libuv's architecture:
-  ///
-  /// 1. Timers          -- fire expired libuv C timers + JS WebTimers
-  /// 2. Pending work     -- module progress, task spawner, async ops,
-  ///    nextTick/macrotask drain, immediates, rejections
-  /// 3. I/O              -- drive TCP read/write/accept via UvLoopInner
-  /// 4. Idle / Prepare   -- libuv idle + prepare callbacks
-  /// 5. Check            -- libuv check callbacks
-  /// 6. Close            -- close callbacks (Rust + libuv)
-  ///
-  /// Microtask checkpoints run between phases.
   fn poll_event_loop_inner(
-    &self,
+    &mut self,
     cx: &mut Context,
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     poll_options: PollEventLoopOptions,
-  ) -> Poll<Result<(), CoreError>> {
+  ) -> Poll<Result<(), Error>> {
     let has_inspector = self.inner.state.has_inspector.get();
     self.inner.state.waker.register(cx.waker());
 
-    // Pre-phase: Inspector + V8 message loop pump
     if has_inspector {
-      self.inspector().poll_sessions_from_event_loop(cx);
+      // We poll the inspector first.
+      let _ = self.inspector().borrow().poll_sessions(Some(cx)).unwrap();
     }
+
     if poll_options.pump_v8_message_loop {
       self.pump_v8_message_loop(scope)?;
     }
@@ -2009,166 +1755,61 @@ impl JsRuntime {
     let realm = &self.inner.main_realm;
     let modules = &realm.0.module_map;
     let context_state = &realm.0.context_state;
-
-    // Set the v8::Context pointer in the uv_loop so libuv-style callbacks
-    // can retrieve it via context_from_loop().
-    if let Some(loop_ptr) = context_state.uv_loop_ptr.get() {
-      let context = scope.get_current_context();
-      // SAFETY: `v8::Local<v8::Context>` is a thin pointer (one pointer
-      // wide). We store it as `*mut c_void` in `loop_.data` for the
-      // duration of this event loop tick. Callbacks reconstruct it via
-      // `std::mem::transmute` in `context_from_loop()`. The context is
-      // alive for the entire tick because `scope` holds it.
-      const _: () = assert!(
-        std::mem::size_of::<v8::Local<v8::Context>>()
-          == std::mem::size_of::<*mut std::ffi::c_void>()
-      );
-      unsafe {
-        let ctx_ptr: *mut std::ffi::c_void = std::mem::transmute(context);
-        (*loop_ptr).data = ctx_ptr;
-      }
-    }
     let exception_state = &context_state.exception_state;
 
-    // Tight I/O loop: when run_io does work, re-run I/O phases immediately
-    // without returning to tokio. This avoids kqueue/kevent round-trip
-    // latency between batches.
-    let mut dispatched_ops = false;
-    let mut did_work = false;
-    let mut uv_did_io = false;
-    // ===== Phase 1: Timers =====
-    // 1a. Fire expired libuv C timers
-    if let Some(uv_inner_ptr) = context_state.uv_loop_inner.get() {
-      unsafe { (*uv_inner_ptr).run_timers() };
-    }
-    // 1b. Fire expired JS timers (direct v8::Function::call per timer)
-    did_work |= Self::dispatch_timers(cx, scope, context_state);
-    scope.perform_microtask_checkpoint();
-
-    // ===== Phase 2: Pending work =====
-    // Module progress polling (before ops, matching original ordering)
     modules.poll_progress(cx, scope)?;
 
-    // 2a. V8 task spawner tasks
-    dispatched_ops |= Self::dispatch_task_spawner(cx, scope, context_state);
-
-    // 2b. Poll and resolve completed async ops
-    // NOTE: No microtask checkpoint between ops and nextTick/macrotask!
-    // This matches the old eventLoopTick behavior where ops resolve,
-    // nextTick drains, and macrotasks run all within the same JS call
-    // before any microtask checkpoint. Promise continuations (like await
-    // resumption) run only after all three have completed.
-    dispatched_ops |= Self::dispatch_pending_ops(cx, scope, context_state)?;
-
-    // 2c. nextTick drain + macrotask drain (before microtask checkpoint)
-    // Only drain if there's actual work (ops dispatched, tick scheduled, or timers fired).
-    // This prevents macrotask callbacks from running on empty iterations.
-    let has_tick_scheduled = context_state.has_next_tick_scheduled.get();
-    dispatched_ops |= has_tick_scheduled;
-    if dispatched_ops || did_work || has_tick_scheduled {
-      Self::drain_next_tick_and_macrotasks(scope, context_state)?;
-    }
-
-    // 2d. Immediates (if ops or timers did work)
-    if (did_work || dispatched_ops)
-      && context_state.immediate_info.borrow().ref_count > 0
-    {
-      Self::do_js_run_immediate_callbacks(scope, context_state)?;
-    }
-
-    // 2e. Handle promise rejections (after nextTick/macrotask, since
-    // unhandledrejection handlers are run in macrotask callbacks)
-    Self::dispatch_rejections(scope, context_state, exception_state)?;
-    scope.perform_microtask_checkpoint();
-
-    // ===== Phase 3: I/O =====
-    // Tight I/O loop: when run_io reads data and fires callbacks, the
-    // resulting JS work (nextTick/macrotasks from HTTP2 frame processing)
-    // may produce write calls. Drain those immediately and re-poll for
-    // more data, avoiding kqueue/kevent round-trip latency between batches.
-    if let Some(uv_inner_ptr) = context_state.uv_loop_inner.get() {
-      unsafe {
-        (*uv_inner_ptr).set_waker(cx.waker());
-      }
-      for _io_spin in 0..8 {
-        let did_io = unsafe { (*uv_inner_ptr).run_io() };
-        if !did_io {
-          break;
-        }
-        uv_did_io = true;
-        scope.perform_microtask_checkpoint();
-        Self::drain_next_tick_and_macrotasks(scope, context_state)?;
-        scope.perform_microtask_checkpoint();
-      }
-    }
-
-    // ===== Phase 4: Idle / Prepare =====
-    if let Some(uv_inner_ptr) = context_state.uv_loop_inner.get() {
-      unsafe {
-        (*uv_inner_ptr).run_idle();
-        (*uv_inner_ptr).run_prepare();
-      };
-    }
-    scope.perform_microtask_checkpoint();
-
-    // ===== Phase 5: Check =====
-    if let Some(uv_inner_ptr) = context_state.uv_loop_inner.get() {
-      unsafe { (*uv_inner_ptr).run_check() };
-    }
-    scope.perform_microtask_checkpoint();
-
-    // ===== Phase 6: Close =====
+    // Resolve async ops, run all next tick callbacks and macrotasks callbacks
+    // and only then check for any promise exceptions (`unhandledrejection`
+    // handlers are run in macrotasks callbacks so we need to let them run
+    // first).
+    let dispatched_ops = Self::do_js_event_loop_tick_realm(
+      cx,
+      scope,
+      context_state,
+      exception_state,
+    )?;
     exception_state.check_exception_condition(scope)?;
-    {
-      let mut phases = context_state.event_loop_phases.borrow_mut();
-      phases.run_close_callbacks();
-    }
-    if let Some(uv_inner_ptr) = context_state.uv_loop_inner.get() {
-      unsafe { (*uv_inner_ptr).run_close() };
-    }
-    scope.perform_microtask_checkpoint();
 
-    // Evaluate pending state
+    // Get the pending state from the main realm, or all realms
     let pending_state =
       EventLoopPendingState::new(scope, context_state, modules);
 
     if !pending_state.is_pending() {
       if has_inspector {
         let inspector = self.inspector();
-        let sessions_state = inspector.sessions_state();
+        let has_active_sessions = inspector.borrow().has_active_sessions();
+        let has_blocking_sessions = inspector.borrow().has_blocking_sessions();
 
-        if poll_options.wait_for_inspector && sessions_state.has_active {
-          if sessions_state.has_blocking {
-            return Poll::Pending;
-          }
-
-          if sessions_state.has_nonblocking_wait_for_disconnect {
+        if poll_options.wait_for_inspector && has_active_sessions {
+          // If there are no blocking sessions (eg. REPL) we can now notify
+          // debugger that the program has finished running and we're ready
+          // to exit the process once debugger disconnects.
+          if !has_blocking_sessions {
             let context = self.main_context();
-            inspector.context_destroyed(scope, context);
+            inspector.borrow_mut().context_destroyed(scope, context);
             self.wait_for_inspector_disconnect();
-            return Poll::Pending;
           }
+
+          return Poll::Pending;
         }
       }
 
       return Poll::Ready(Ok(()));
     }
 
-    // Run immediates if not already run above and there are refed immediates pending
-    if !did_work && !dispatched_ops && pending_state.has_refed_immediates > 0 {
-      Self::do_js_run_immediate_callbacks(scope, context_state)?;
-      scope.perform_microtask_checkpoint();
-    }
-
-    // Re-wake logic for next iteration
+    // Check if more async ops have been dispatched
+    // during this turn of event loop.
+    // If there are any pending background tasks, we also wake the runtime to
+    // make sure we don't miss them.
+    // TODO(andreubotella) The event loop will spin as long as there are pending
+    // background tasks. We should look into having V8 notify us when a
+    // background task is done.
     #[allow(clippy::suspicious_else_formatting, clippy::if_same_then_else)]
     {
       if pending_state.has_pending_background_tasks
         || pending_state.has_tick_scheduled
-        || pending_state.has_outstanding_immediates
-        || pending_state.has_refed_immediates > 0
         || pending_state.has_pending_promise_events
-        || uv_did_io
       {
         self.inner.state.waker.wake();
       } else
@@ -2188,15 +1829,11 @@ impl JsRuntime {
         || pending_state.has_pending_background_tasks
         || pending_state.has_pending_external_ops
         || pending_state.has_tick_scheduled
-        || pending_state.has_refed_immediates > 0
       {
         // pass, will be polled again
       } else {
         return Poll::Ready(Err(
-          CoreErrorKind::Js(find_and_report_stalled_level_await_in_any_realm(
-            scope, &realm.0,
-          ))
-          .into_box(),
+          find_and_report_stalled_level_await_in_any_realm(scope, &realm.0),
         ));
       }
     }
@@ -2207,17 +1844,16 @@ impl JsRuntime {
         || pending_state.has_pending_background_tasks
         || pending_state.has_pending_external_ops
         || pending_state.has_tick_scheduled
-        || pending_state.has_refed_immediates > 0
       {
         // pass, will be polled again
       } else if realm.modules_idle() {
         return Poll::Ready(Err(
-          CoreErrorKind::Js(find_and_report_stalled_level_await_in_any_realm(
-            scope, &realm.0,
-          ))
-          .into_box(),
+          find_and_report_stalled_level_await_in_any_realm(scope, &realm.0),
         ));
       } else {
+        // Delay the above error by one spin of the event loop. A dynamic import
+        // evaluation may complete during this, in which case the counter will
+        // reset.
         realm.increment_modules_idle();
         self.inner.state.waker.wake();
       }
@@ -2228,9 +1864,9 @@ impl JsRuntime {
 }
 
 fn find_and_report_stalled_level_await_in_any_realm(
-  scope: &mut v8::PinScope,
+  scope: &mut v8::HandleScope,
   inner_realm: &JsRealmInner,
-) -> Box<JsError> {
+) -> Error {
   let module_map = inner_realm.module_map();
   let messages = module_map.find_stalled_top_level_await(scope);
 
@@ -2241,23 +1877,22 @@ fn find_and_report_stalled_level_await_in_any_realm(
     // situation is gonna be very rare, if ever happening).
     let msg = v8::Local::new(scope, &messages[0]);
     let js_error = JsError::from_v8_message(scope, msg);
-    return js_error;
+    return js_error.into();
   }
 
   unreachable!("Expected at least one stalled top-level await");
 }
 
-fn create_context<'s, 'i>(
-  scope: &mut v8::PinScope<'s, 'i, ()>,
+fn create_context<'a>(
+  scope: &mut v8::HandleScope<'a, ()>,
   global_template_middlewares: &[GlobalTemplateMiddlewareFn],
   global_object_middlewares: &[GlobalObjectMiddlewareFn],
   has_snapshot: bool,
-) -> v8::Local<'s, v8::Context> {
+) -> v8::Local<'a, v8::Context> {
   let context = if has_snapshot {
     // Try to load the 1st index first, embedder may have used 0th for something else (like node:vm).
-    v8::Context::from_snapshot(scope, 1, Default::default()).unwrap_or_else(
-      || v8::Context::from_snapshot(scope, 0, Default::default()).unwrap(),
-    )
+    v8::Context::from_snapshot(scope, 1)
+      .unwrap_or_else(|| v8::Context::from_snapshot(scope, 0).unwrap())
   } else {
     // Set up the global object template and create context from it.
     let mut global_object_template = v8::ObjectTemplate::new(scope);
@@ -2266,13 +1901,7 @@ fn create_context<'s, 'i>(
     }
 
     global_object_template.set_internal_field_count(2);
-    v8::Context::new(
-      scope,
-      v8::ContextOptions {
-        global_template: Some(global_object_template),
-        ..Default::default()
-      },
-    )
+    v8::Context::new_from_template(scope, global_object_template)
   };
 
   let scope = &mut v8::ContextScope::new(scope, context);
@@ -2298,7 +1927,7 @@ impl JsRuntimeForSnapshot {
   /// Try to create a new runtime, returning an error if the process fails.
   pub fn try_new(
     mut options: RuntimeOptions,
-  ) -> Result<JsRuntimeForSnapshot, CoreError> {
+  ) -> Result<JsRuntimeForSnapshot, Error> {
     setup::init_v8(
       options.v8_platform.take(),
       true,
@@ -2315,6 +1944,8 @@ impl JsRuntimeForSnapshot {
   pub fn snapshot(mut self) -> Box<[u8]> {
     // Ensure there are no live inspectors to prevent crashes.
     self.inner.prepare_for_cleanup();
+    let externals_count =
+      self.0.allocations.external_refs.as_ref().unwrap().len() as _;
     let original_sources =
       std::mem::take(&mut self.0.allocations.original_sources);
     let external_strings = original_sources
@@ -2325,24 +1956,21 @@ impl JsRuntimeForSnapshot {
 
     // Set the context to be snapshot's default context
     {
-      jsrealm::context_scope!(scope, realm, self.v8_isolate());
-      let default_context = v8::Context::new(scope, Default::default());
+      let mut scope = realm.handle_scope(self.v8_isolate());
+      let default_context = v8::Context::new(&mut scope);
       scope.set_default_context(default_context);
 
-      let local_context = v8::Local::new(scope, realm.context());
+      let local_context = v8::Local::new(&mut scope, realm.context());
       scope.add_context(local_context);
     }
 
     // Borrow the source maps during the snapshot to avoid copies
-    let source_maps = self
-      .inner
-      .state
-      .source_mapper
-      .borrow_mut()
-      .take_ext_source_maps();
+    let source_maps = std::mem::take(
+      &mut self.inner.state.source_mapper.borrow_mut().ext_source_maps,
+    );
     let mut ext_source_maps = HashMap::with_capacity(source_maps.len());
     for (k, v) in &source_maps {
-      ext_source_maps.insert(k.as_static_str().unwrap(), v.as_ref());
+      ext_source_maps.insert(k.clone(), v.as_ref());
     }
 
     // Serialize the module map and store its data in the snapshot.
@@ -2356,12 +1984,6 @@ impl JsRuntimeForSnapshot {
         let module_map = realm.0.module_map();
         module_map.serialize_for_snapshotting(&mut data_store)
       };
-      let function_templates_data = {
-        let function_templates = realm.0.function_templates();
-        let f = std::mem::take(&mut *function_templates.borrow_mut());
-
-        f.serialize_for_snapshotting(&mut data_store)
-      };
       let maybe_js_handled_promise_rejection_cb = {
         let context_state = &realm.0.context_state;
         let exception_state = &context_state.exception_state;
@@ -2372,30 +1994,21 @@ impl JsRuntimeForSnapshot {
       }
       .map(|cb| data_store.register(cb));
 
-      let ext_import_meta_proto = realm
-        .0
-        .context_state
-        .ext_import_meta_proto
-        .borrow()
-        .clone()
-        .map(|p| data_store.register(p));
-
       let snapshotted_data = SnapshottedData {
         module_map_data,
-        function_templates_data,
+        externals_count,
         op_count: self.inner.op_count,
         addl_refs_count: self.inner.addl_refs_count,
         source_count: self.inner.source_count,
-        extensions: self.inner.extensions.clone(),
+        extension_count: self.inner.extension_count,
         js_handled_promise_rejection_cb: maybe_js_handled_promise_rejection_cb,
-        ext_import_meta_proto,
         ext_source_maps,
         external_strings,
       };
 
-      jsrealm::context_scope!(scope, realm, self.v8_isolate());
+      let mut scope = realm.handle_scope(self.v8_isolate());
       snapshot::store_snapshotted_data_for_snapshot(
-        scope,
+        &mut scope,
         realm.context().clone(),
         snapshotted_data,
         data_store,
@@ -2425,15 +2038,12 @@ pub(crate) struct EventLoopPendingState {
   has_tick_scheduled: bool,
   has_pending_promise_events: bool,
   has_pending_external_ops: bool,
-  has_outstanding_immediates: bool,
-  has_refed_immediates: u32,
-  has_uv_alive_handles: bool,
 }
 
 impl EventLoopPendingState {
   /// Collect event loop state from all the sub-states.
   pub fn new(
-    scope: &mut v8::PinScope<()>,
+    scope: &mut v8::HandleScope<()>,
     state: &ContextState,
     modules: &ModuleMap,
   ) -> Self {
@@ -2459,16 +2069,6 @@ impl EventLoopPendingState {
     let has_pending_refed_ops = has_pending_tasks
       || has_pending_refed_timers
       || num_pending_ops > num_unrefed_ops;
-    let (has_outstanding_immediates, has_refed_immediates) = {
-      let info = state.immediate_info.borrow();
-      (info.has_outstanding, info.ref_count)
-    };
-    let has_uv_alive_handles =
-      if let Some(uv_inner_ptr) = state.uv_loop_inner.get() {
-        unsafe { (*uv_inner_ptr).has_alive_handles() }
-      } else {
-        false
-      };
     EventLoopPendingState {
       has_pending_ops: has_pending_refed_ops
         || has_pending_timers
@@ -2481,14 +2081,11 @@ impl EventLoopPendingState {
       has_tick_scheduled: state.has_next_tick_scheduled.get(),
       has_pending_promise_events,
       has_pending_external_ops: state.external_ops_tracker.has_pending_ops(),
-      has_outstanding_immediates,
-      has_refed_immediates,
-      has_uv_alive_handles,
     }
   }
 
   /// Collect event loop state from all the states stored in the scope.
-  pub fn new_from_scope(scope: &mut v8::PinScope) -> Self {
+  pub fn new_from_scope(scope: &mut v8::HandleScope) -> Self {
     let module_map = JsRealm::module_map_from(scope);
     let context_state = JsRealm::state_from_scope(scope);
     Self::new(scope, &context_state, &module_map)
@@ -2501,10 +2098,8 @@ impl EventLoopPendingState {
       || self.has_pending_module_evaluation
       || self.has_pending_background_tasks
       || self.has_tick_scheduled
-      || self.has_refed_immediates > 0
       || self.has_pending_promise_events
       || self.has_pending_external_ops
-      || self.has_uv_alive_handles
   }
 }
 
@@ -2523,7 +2118,7 @@ where
 }
 
 impl JsRuntimeState {
-  pub(crate) fn inspector(&self) -> Rc<JsRuntimeInspector> {
+  pub(crate) fn inspector(&self) -> Rc<RefCell<JsRuntimeInspector>> {
     self.inspector.borrow().as_ref().unwrap().clone()
   }
 
@@ -2547,7 +2142,7 @@ impl JsRuntimeState {
       .inspector
       .borrow()
       .as_ref()
-      .map(|inspector| f(inspector))
+      .map(|inspector| f(&inspector.borrow()))
   }
 }
 
@@ -2558,9 +2153,9 @@ impl JsRuntime {
     &mut self,
     id: ModuleId,
   ) -> Result<(), v8::Global<v8::Value>> {
-    let isolate = &mut *self.inner.v8_isolate;
+    let isolate = &mut self.inner.v8_isolate;
     let realm = JsRealm::clone(&self.inner.main_realm);
-    jsrealm::context_scope!(scope, realm, isolate);
+    let scope = &mut realm.handle_scope(isolate);
     realm.instantiate_module(scope, id)
   }
 
@@ -2584,10 +2179,10 @@ impl JsRuntime {
   pub fn mod_evaluate(
     &mut self,
     id: ModuleId,
-  ) -> impl Future<Output = Result<(), CoreError>> + use<> {
-    let isolate = &mut *self.inner.v8_isolate;
+  ) -> impl Future<Output = Result<(), Error>> {
+    let isolate = &mut self.inner.v8_isolate;
     let realm = &self.inner.main_realm;
-    jsrealm::context_scope!(scope, realm, isolate);
+    let scope = &mut realm.handle_scope(isolate);
     self.inner.main_realm.0.module_map.mod_evaluate(scope, id)
   }
 
@@ -2607,7 +2202,7 @@ impl JsRuntime {
     &mut self,
     specifier: &ModuleSpecifier,
     code: impl IntoModuleCodeString,
-  ) -> Result<ModuleId, CoreError> {
+  ) -> Result<ModuleId, Error> {
     let isolate = &mut self.inner.v8_isolate;
     self
       .inner
@@ -2631,7 +2226,7 @@ impl JsRuntime {
   pub async fn load_main_es_module(
     &mut self,
     specifier: &ModuleSpecifier,
-  ) -> Result<ModuleId, CoreError> {
+  ) -> Result<ModuleId, Error> {
     let isolate = &mut self.inner.v8_isolate;
     self
       .inner
@@ -2657,14 +2252,14 @@ impl JsRuntime {
     &mut self,
     specifier: &ModuleSpecifier,
     code: impl IntoModuleCodeString,
-  ) -> Result<ModuleId, CoreError> {
+  ) -> Result<ModuleId, Error> {
     let isolate = &mut self.inner.v8_isolate;
     self
       .inner
       .main_realm
       .load_side_es_module_from_code(
         isolate,
-        specifier.to_string(),
+        specifier,
         Some(code.into_module_code()),
       )
       .await
@@ -2681,12 +2276,12 @@ impl JsRuntime {
   pub async fn load_side_es_module(
     &mut self,
     specifier: &ModuleSpecifier,
-  ) -> Result<ModuleId, CoreError> {
+  ) -> Result<ModuleId, Error> {
     let isolate = &mut self.inner.v8_isolate;
     self
       .inner
       .main_realm
-      .load_side_es_module_from_code(isolate, specifier.to_string(), None)
+      .load_side_es_module_from_code(isolate, specifier, None)
       .await
   }
 
@@ -2701,7 +2296,7 @@ impl JsRuntime {
     &mut self,
     specifier: impl IntoModuleName,
     code: impl IntoModuleCodeString,
-  ) -> Result<v8::Global<v8::Value>, CoreError> {
+  ) -> Result<v8::Global<v8::Value>, Error> {
     let isolate = &mut self.inner.v8_isolate;
     self.inner.main_realm.lazy_load_es_module_with_code(
       isolate,
@@ -2710,161 +2305,54 @@ impl JsRuntime {
     )
   }
 
-  fn do_js_run_immediate_callbacks<'s, 'i>(
-    scope: &mut v8::PinScope<'s, 'i>,
-    context_state: &ContextState,
-  ) -> Result<(), Box<JsError>> {
-    v8::tc_scope!(let tc_scope, scope);
-
-    let undefined = v8::undefined(tc_scope).into();
-    let run_immediate_callbacks_cb =
-      context_state.run_immediate_callbacks_cb.borrow();
-    let run_immediate_callbacks_cb =
-      run_immediate_callbacks_cb.as_ref().unwrap().open(tc_scope);
-
-    run_immediate_callbacks_cb.call(tc_scope, undefined, &[]);
-
-    if let Some(exception) = tc_scope.exception() {
-      let e: Result<(), Box<JsError>> =
-        exception_to_err_result(tc_scope, exception, false, true);
-      return e;
-    }
-    Ok(())
-  }
-
-  /// Phase 1 (Timers): Poll JS WebTimers, dispatch each callback directly
-  /// via v8::Function::call. Microtask checkpoint + nextTick drain between
-  /// each timer callback.
-  fn dispatch_timers<'s, 'i>(
+  fn do_js_event_loop_tick_realm(
     cx: &mut Context,
-    scope: &mut v8::PinScope<'s, 'i>,
+    scope: &mut v8::HandleScope,
     context_state: &ContextState,
-  ) -> bool {
-    let expired = match context_state.timers.poll_timers(cx) {
-      Poll::Ready(expired) => expired,
-      _ => return false,
-    };
+    exception_state: &ExceptionState,
+  ) -> Result<bool, Error> {
+    let mut dispatched_ops = false;
 
-    if expired.is_empty() {
-      return false;
-    }
-
-    let traces_enabled = context_state.activity_traces.is_enabled();
-    let undefined: v8::Local<v8::Value> = v8::undefined(scope).into();
-    let global_this = scope.get_current_context().global(scope).into();
-
-    for (timer_id, timer_type) in &expired {
-      // Extract the timer data; if it was cancelled during this dispatch
-      // loop (e.g. clearTimeout called from an earlier callback), skip it.
-      let Some((callback, depth)) =
-        context_state.timers.take_fired_timer(*timer_id, timer_type)
-      else {
-        continue;
-      };
-
-      if traces_enabled {
-        context_state
-          .activity_traces
-          .complete(RuntimeActivityType::Timer, *timer_id as _);
-      }
-
-      // Set timer depth via JS setter
-      {
-        let set_timer_depth_cb = context_state.js_set_timer_depth_cb.borrow();
-        let set_timer_depth_fn =
-          set_timer_depth_cb.as_ref().unwrap().open(scope);
-        let depth_val = v8::Integer::new(scope, depth as i32);
-        set_timer_depth_fn.call(scope, undefined, &[depth_val.into()]);
-      }
-
-      // Call the timer callback directly
-      {
-        v8::tc_scope!(let tc_scope, scope);
-        let cb = callback.open(tc_scope);
-        cb.call(tc_scope, global_this, &[]);
-
-        if let Some(exception) = tc_scope.exception() {
-          // Report exception but don't abort the timer loop.
-          // Globalize the exception value, then get report fn and call it.
-          let exc_global = v8::Global::new(tc_scope, exception);
-          {
-            let report_exception_cb =
-              context_state.js_report_exception_cb.borrow();
-            if let Some(report_fn_global) = report_exception_cb.as_ref() {
-              let report_fn = report_fn_global.open(tc_scope);
-              let exc_local = v8::Local::new(tc_scope, &exc_global);
-              report_fn.call(tc_scope, undefined, &[exc_local]);
-            }
-          }
-        }
-      }
-
-      // Microtask checkpoint between each timer
-      scope.perform_microtask_checkpoint();
-
-      // Drain nextTick between each timer callback
-      {
-        let has_tick = context_state.has_next_tick_scheduled.get();
-        let drain_cb =
-          context_state.js_drain_next_tick_and_macrotasks_cb.borrow();
-        let drain_fn = drain_cb.as_ref().unwrap().open(scope);
-        let has_tick_val = v8::Boolean::new(scope, has_tick);
-        drain_fn.call(scope, undefined, &[has_tick_val.into()]);
-      }
-
-      scope.perform_microtask_checkpoint();
-    }
-
-    // Reset timer depth to 0 after all timers
-    {
-      let set_timer_depth_cb = context_state.js_set_timer_depth_cb.borrow();
-      let set_timer_depth_fn = set_timer_depth_cb.as_ref().unwrap().open(scope);
-      let zero = v8::Integer::new(scope, 0);
-      set_timer_depth_fn.call(scope, undefined, &[zero.into()]);
-    }
-
-    true
-  }
-
-  /// Phase 2a: Poll and dispatch V8 task spawner tasks.
-  fn dispatch_task_spawner(
-    cx: &mut Context,
-    scope: &mut v8::PinScope,
-    context_state: &ContextState,
-  ) -> bool {
-    let mut dispatched = false;
+    // Poll any pending task spawner tasks. Note that we need to poll separately because otherwise
+    // Rust will extend the lifetime of the borrow longer than we expect.
     let mut retries = 3;
     while let Poll::Ready(tasks) =
       context_state.task_spawner_factory.poll_inner(cx)
     {
-      dispatched = true;
+      // TODO(mmastrac): we are using this flag
+      dispatched_ops = true;
       for task in tasks {
         task(scope);
       }
+      // We may need to perform a microtask checkpoint here
       scope.perform_microtask_checkpoint();
 
+      // We don't want tasks that spawn other tasks to starve the event loop, so break
+      // after three times around and allow the remainder of the event loop to spin.
       retries -= 1;
       if retries == 0 {
         cx.waker().wake_by_ref();
         break;
       }
     }
-    dispatched
-  }
 
-  /// Phase 2b: Poll completed async ops and batch-resolve via JS __resolveOps.
-  fn dispatch_pending_ops<'s, 'i>(
-    cx: &mut Context,
-    scope: &mut v8::PinScope<'s, 'i>,
-    context_state: &ContextState,
-  ) -> Result<bool, Box<JsError>> {
+    // We return async responses to JS in bounded batches. Note that because
+    // we're passing these to JS as arguments, it is possible to overflow the
+    // JS stack by just passing too many.
     const MAX_VEC_SIZE_FOR_OPS: usize = 1024;
 
+    // each batch is a flat vector of tuples:
+    // `[promise_id1, op_result1, promise_id2, op_result2, ...]`
+    // promise_id is a simple integer, op_result is an ops::OpResult
+    // which contains a value OR an error, encoded as a tuple.
+    // This batch is received in JS via the special `arguments` variable
+    // and then each tuple is used to resolve or reject promises
     let mut args: SmallVec<[v8::Local<v8::Value>; 32]> =
       SmallVec::with_capacity(32);
 
     loop {
       if args.len() >= MAX_VEC_SIZE_FOR_OPS {
+        // We have too many, bail for now but re-wake the waker
         cx.waker().wake_by_ref();
         break;
       }
@@ -2875,7 +2363,7 @@ impl JsRuntime {
         break;
       };
 
-      let res = res.unwrap(scope);
+      let res = res.unwrap(scope, context_state.get_error_class_fn);
 
       {
         let op_ctx = &context_state.op_ctxs[op_id as usize];
@@ -2892,42 +2380,15 @@ impl JsRuntime {
       context_state
         .activity_traces
         .complete(RuntimeActivityType::AsyncOp, promise_id as _);
+      dispatched_ops |= true;
       args.push(v8::Integer::new(scope, promise_id).into());
-      args.push(v8::Boolean::new(scope, res.is_ok()).into());
       args.push(res.unwrap_or_else(std::convert::identity));
     }
 
-    if args.is_empty() {
-      return Ok(false);
-    }
-
     let undefined: v8::Local<v8::Value> = v8::undefined(scope).into();
+    let has_tick_scheduled = context_state.has_next_tick_scheduled.get();
+    dispatched_ops |= has_tick_scheduled;
 
-    v8::tc_scope!(let tc_scope, scope);
-
-    let resolve_ops_cb = context_state.js_resolve_ops_cb.borrow();
-    let resolve_ops_fn = resolve_ops_cb.as_ref().unwrap().open(tc_scope);
-    resolve_ops_fn.call(tc_scope, undefined, args.as_slice());
-
-    if let Some(exception) = tc_scope.exception() {
-      return exception_to_err_result(tc_scope, exception, false, true);
-    }
-    if tc_scope.has_terminated() || tc_scope.is_execution_terminating() {
-      return Ok(false);
-    }
-
-    Ok(true)
-  }
-
-  /// Phase 2c: Handle promise rejections.
-  fn dispatch_rejections<'s, 'i>(
-    scope: &mut v8::PinScope<'s, 'i>,
-    context_state: &ContextState,
-    exception_state: &ExceptionState,
-  ) -> Result<(), Box<JsError>> {
-    let undefined: v8::Local<v8::Value> = v8::undefined(scope).into();
-
-    // First handle "handled" rejections
     while let Some((promise, result)) = exception_state
       .pending_handled_promise_rejections
       .borrow_mut()
@@ -2939,6 +2400,7 @@ impl JsRuntime {
         .as_ref()
       {
         let function = handler.open(scope);
+
         let args = [
           v8::Local::new(scope, promise).into(),
           v8::Local::new(scope, result),
@@ -2947,63 +2409,82 @@ impl JsRuntime {
       }
     }
 
-    // Then handle unhandled rejections
-    if exception_state
+    let rejections = if !exception_state
       .pending_promise_rejections
-      .borrow()
+      .borrow_mut()
       .is_empty()
     {
-      return Ok(());
-    }
+      // Avoid holding the pending rejection lock longer than necessary
+      let mut pending_rejections =
+        exception_state.pending_promise_rejections.borrow_mut();
+      let mut rejections = VecDeque::default();
+      std::mem::swap(&mut *pending_rejections, &mut rejections);
+      drop(pending_rejections);
 
-    let mut pending_rejections =
-      exception_state.pending_promise_rejections.borrow_mut();
-    let mut rejections = VecDeque::default();
-    std::mem::swap(&mut *pending_rejections, &mut rejections);
-    drop(pending_rejections);
+      let arr = v8::Array::new(scope, (rejections.len() * 2) as i32);
+      let mut index = 0;
+      for rejection in rejections.into_iter() {
+        let value = v8::Local::new(scope, rejection.0);
+        arr.set_index(scope, index, value.into());
+        index += 1;
+        let value = v8::Local::new(scope, rejection.1);
+        arr.set_index(scope, index, value);
+        index += 1;
+      }
+      arr.into()
+    } else {
+      undefined
+    };
 
-    let mut args: SmallVec<[v8::Local<v8::Value>; 16]> =
-      SmallVec::with_capacity(rejections.len() * 3);
-    for rejection in rejections.into_iter() {
-      args.push(v8::Local::new(scope, rejection.0).into());
-      args.push(v8::Local::new(scope, rejection.1));
-      args.push(v8::Local::new(scope, rejection.2));
-    }
+    args.push(rejections);
 
-    v8::tc_scope!(let tc_scope, scope);
+    // TODO(mmastrac): timer dispatch should be done via direct function call, but we will have to start
+    // storing the exception-reporting callback.
+    let timers =
+      if let Poll::Ready(timers) = context_state.timers.poll_timers(cx) {
+        let traces_enabled = context_state.activity_traces.is_enabled();
+        let arr = v8::Array::new(scope, (timers.len() * 3) as _);
+        #[allow(clippy::needless_range_loop)]
+        for i in 0..timers.len() {
+          if traces_enabled {
+            // Timer and interval traces both use RuntimeActivityType::Timer
+            context_state
+              .activity_traces
+              .complete(RuntimeActivityType::Timer, timers[i].0 as _);
+          }
+          // depth, id, function
+          let value = v8::Integer::new(scope, timers[i].1 .1 as _);
+          arr.set_index(scope, (i * 3) as _, value.into());
+          let value = v8::Number::new(scope, timers[i].0 as _);
+          arr.set_index(scope, (i * 3 + 1) as _, value.into());
+          let value = v8::Local::new(scope, timers[i].1 .0.clone());
+          arr.set_index(scope, (i * 3 + 2) as _, value.into());
+        }
+        arr.into()
+      } else {
+        undefined
+      };
+    args.push(timers);
 
-    let handle_rejections_cb = context_state.js_handle_rejections_cb.borrow();
-    let handle_rejections_fn =
-      handle_rejections_cb.as_ref().unwrap().open(tc_scope);
-    handle_rejections_fn.call(tc_scope, undefined, args.as_slice());
+    let has_tick_scheduled = v8::Boolean::new(scope, has_tick_scheduled);
+    args.push(has_tick_scheduled.into());
+
+    let tc_scope = &mut v8::TryCatch::new(scope);
+    let js_event_loop_tick_cb = context_state.js_event_loop_tick_cb.borrow();
+    let js_event_loop_tick_cb =
+      js_event_loop_tick_cb.as_ref().unwrap().open(tc_scope);
+
+    js_event_loop_tick_cb.call(tc_scope, undefined, args.as_slice());
 
     if let Some(exception) = tc_scope.exception() {
       return exception_to_err_result(tc_scope, exception, false, true);
     }
 
-    Ok(())
-  }
-
-  /// Phase 5a: Drain nextTick queue and macrotask queue.
-  fn drain_next_tick_and_macrotasks<'s, 'i>(
-    scope: &mut v8::PinScope<'s, 'i>,
-    context_state: &ContextState,
-  ) -> Result<(), Box<JsError>> {
-    let undefined: v8::Local<v8::Value> = v8::undefined(scope).into();
-    let has_tick_scheduled = context_state.has_next_tick_scheduled.get();
-
-    v8::tc_scope!(let tc_scope, scope);
-
-    let drain_cb = context_state.js_drain_next_tick_and_macrotasks_cb.borrow();
-    let drain_fn = drain_cb.as_ref().unwrap().open(tc_scope);
-    let has_tick_val = v8::Boolean::new(tc_scope, has_tick_scheduled);
-    drain_fn.call(tc_scope, undefined, &[has_tick_val.into()]);
-
-    if let Some(exception) = tc_scope.exception() {
-      return exception_to_err_result(tc_scope, exception, false, true);
+    if tc_scope.has_terminated() || tc_scope.is_execution_terminating() {
+      return Ok(false);
     }
 
-    Ok(())
+    Ok(dispatched_ops)
   }
 }
 

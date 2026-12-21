@@ -1,19 +1,16 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 use super::RequestedModuleType;
-use crate::ModuleCodeString;
-use crate::ModuleSource;
 use crate::fast_string::FastString;
 use crate::modules::ModuleId;
 use crate::modules::ModuleInfo;
 use crate::modules::ModuleLoadId;
 use crate::modules::ModuleName;
-use crate::modules::ModuleReference;
 use crate::modules::ModuleRequest;
 use crate::modules::ModuleType;
 use crate::runtime::SnapshotDataId;
 use crate::runtime::SnapshotLoadDataStore;
 use crate::runtime::SnapshotStoreDataStore;
+use crate::ModuleCodeString;
 use serde::Deserialize;
 use serde::Serialize;
 use std::cell::RefCell;
@@ -127,57 +124,6 @@ pub(crate) type SyntheticModuleExports =
 pub(crate) type SyntheticModuleExportsStore =
   HashMap<v8::Global<v8::Module>, SyntheticModuleExports>;
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub(crate) enum ModuleSourceKind {
-  Wasm,
-}
-
-impl ModuleSourceKind {
-  pub fn from_module_type(module_type: &ModuleType) -> Option<Self> {
-    match module_type {
-      ModuleType::Wasm => Some(Self::Wasm),
-      _ => None,
-    }
-  }
-}
-
-#[derive(Debug, Clone, Eq, PartialEq, Hash)]
-enum ModuleSourceType {
-  Loaded(ModuleType),
-  Requested(RequestedModuleType),
-}
-
-#[derive(Debug, Eq, PartialEq, Hash)]
-pub(crate) struct ModuleSourceKey {
-  pub name: ModuleName,
-  typ: ModuleSourceType,
-}
-
-impl ModuleSourceKey {
-  pub fn from_reference(module_reference: &ModuleReference) -> Self {
-    Self {
-      name: module_reference.specifier.to_string().into(),
-      typ: ModuleSourceType::Requested(
-        module_reference.requested_module_type.clone(),
-      ),
-    }
-  }
-
-  pub fn from_loaded_source(loaded_source: &mut ModuleSource) -> Self {
-    let name = if let Some(module_url_found) =
-      loaded_source.cheap_copy_module_url_found()
-    {
-      module_url_found
-    } else {
-      loaded_source.cheap_copy_module_url_specified()
-    };
-    Self {
-      name,
-      typ: ModuleSourceType::Loaded(loaded_source.module_type.clone()),
-    }
-  }
-}
-
 #[derive(Default)]
 pub(crate) struct ModuleMapData {
   /// Inverted index from module to index in `info`.
@@ -198,7 +144,6 @@ pub(crate) struct ModuleMapData {
   pub(crate) synthetic_module_exports_store: SyntheticModuleExportsStore,
   pub(crate) lazy_esm_sources:
     Rc<RefCell<HashMap<ModuleName, ModuleCodeString>>>,
-  pub(crate) sources: HashMap<ModuleSourceKey, Rc<v8::Global<v8::Object>>>,
 }
 
 /// Snapshot-compatible representation of this data.
@@ -272,6 +217,16 @@ impl ModuleMapData {
     }
   }
 
+  pub fn is_registered(
+    &self,
+    specifier: &str,
+    requested_module_type: impl AsRef<RequestedModuleType>,
+  ) -> bool {
+    self
+      .get_id(specifier, requested_module_type.as_ref())
+      .is_some()
+  }
+
   pub(crate) fn alias(
     &mut self,
     name: FastString,
@@ -308,9 +263,10 @@ impl ModuleMapData {
     &self,
     global: &v8::Global<v8::Module>,
   ) -> Option<String> {
-    match self.handles_inverted.get(global) {
-      Some(id) => self.get_name_by_id(*id),
-      _ => None,
+    if let Some(id) = self.handles_inverted.get(global) {
+      self.get_name_by_id(*id)
+    } else {
+      None
     }
   }
 
@@ -318,22 +274,11 @@ impl ModuleMapData {
     &self,
     global: &v8::Global<v8::Module>,
   ) -> Option<ModuleType> {
-    match self.handles_inverted.get(global) {
-      Some(id) => {
-        let info = self.info.get(*id).unwrap();
-        Some(info.module_type.clone())
-      }
-      _ => None,
-    }
-  }
-
-  pub(crate) fn get_info_by_module(
-    &self,
-    global: &v8::Global<v8::Module>,
-  ) -> Option<&ModuleInfo> {
-    match self.handles_inverted.get(global) {
-      Some(id) => Some(self.info.get(*id).unwrap()),
-      _ => None,
+    if let Some(id) = self.handles_inverted.get(global) {
+      let info = self.info.get(*id).unwrap();
+      Some(info.module_type.clone())
+    } else {
+      None
     }
   }
 
@@ -383,7 +328,7 @@ impl ModuleMapData {
 
   pub fn update_with_snapshotted_data(
     &mut self,
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     data_store: &mut SnapshotLoadDataStore,
     data: ModuleMapSnapshotData,
   ) {

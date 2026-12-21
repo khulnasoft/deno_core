@@ -1,42 +1,37 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
-use crate::reactor::Reactor;
-use crate::reactor::ReactorInstant;
-use crate::reactor::ReactorTimer;
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 use cooked_waker::IntoWaker;
 use cooked_waker::ViaRawPointer;
 use cooked_waker::Wake;
 use cooked_waker::WakeRef;
+use futures::Future;
 use std::cell::Cell;
 use std::cell::Ref;
 use std::cell::RefCell;
 use std::cell::UnsafeCell;
+use std::collections::btree_set;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::btree_set;
 use std::mem::MaybeUninit;
 use std::num::NonZeroU64;
-use std::ops::Deref;
 use std::pin::Pin;
+use std::task::ready;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
-use std::task::ready;
 use std::time::Duration;
+use tokio::time::Instant;
+use tokio::time::Sleep;
 
 pub(crate) type WebTimerId = u64;
 
-/// The minimum number of tombstones required to trigger compaction
-const COMPACTION_MINIMUM: usize = 16;
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum TimerType {
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum TimerType {
   Repeat(NonZeroU64),
   Once,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct TimerKey<I: ReactorInstant>(I, u64, TimerType, bool);
+struct TimerKey(Instant, u64, TimerType, bool);
 
 struct TimerData<T> {
   data: T,
@@ -77,31 +72,23 @@ struct TimerData<T> {
 /// https://github.com/denoland/deno/pull/12862 -- Refactor timers to use one async op per timer
 ///
 /// https://github.com/denoland/deno/issues/11398 -- Spurious assertion error when the callback to setInterval lasts longer than the interval
-pub(crate) struct WebTimers<T, R: Reactor> {
-  reactor: R,
+pub(crate) struct WebTimers<T> {
   next_id: Cell<WebTimerId>,
-  timers: RefCell<BTreeSet<TimerKey<R::Instant>>>,
+  timers: RefCell<BTreeSet<TimerKey>>,
   /// We choose a `BTreeMap` over `HashMap` because of memory performance.
   data_map: RefCell<BTreeMap<WebTimerId, TimerData<T>>>,
   /// How many unref'd timers exist?
   unrefd_count: Cell<usize>,
-  /// A heap-allocated MutableSleep. Stored as a raw pointer (not Box) to avoid
-  /// Box's Unique retag conflicting with the self-referential waker pointer.
-  sleep: OwnedPtr<MutableSleep<R::Timer>>,
+  /// A boxed MutableSleep that will allow us to change the Tokio sleep timeout as needed.
+  /// Because this is boxed, we can "safely" unsafely poll it.
+  sleep: Box<MutableSleep>,
   /// The high-res timer lock. No-op on platforms other than Windows.
   high_res_timer_lock: HighResTimerLock,
 }
 
-impl<T, R: Reactor + Default> Default for WebTimers<T, R> {
+impl<T> Default for WebTimers<T> {
   fn default() -> Self {
-    Self::new(R::default())
-  }
-}
-
-impl<T, R: Reactor> WebTimers<T, R> {
-  pub fn new(reactor: R) -> Self {
     Self {
-      reactor,
       next_id: Default::default(),
       timers: Default::default(),
       data_map: Default::default(),
@@ -110,22 +97,15 @@ impl<T, R: Reactor> WebTimers<T, R> {
       high_res_timer_lock: Default::default(),
     }
   }
-
-  #[allow(unused)]
-  pub fn has_pending(&self) -> bool {
-    !self.timers.borrow().is_empty()
-  }
 }
 
-pub(crate) struct WebTimersIterator<'a, T, I: ReactorInstant> {
+pub(crate) struct WebTimersIterator<'a, T> {
   data: Ref<'a, BTreeMap<WebTimerId, TimerData<T>>>,
-  timers: Ref<'a, BTreeSet<TimerKey<I>>>,
+  timers: Ref<'a, BTreeSet<TimerKey>>,
 }
 
-impl<'a, T, I: ReactorInstant> IntoIterator
-  for &'a WebTimersIterator<'a, T, I>
-{
-  type IntoIter = WebTimersIteratorImpl<'a, T, I>;
+impl<'a, T> IntoIterator for &'a WebTimersIterator<'a, T> {
+  type IntoIter = WebTimersIteratorImpl<'a, T>;
   type Item = (u64, bool, bool);
 
   fn into_iter(self) -> Self::IntoIter {
@@ -136,12 +116,12 @@ impl<'a, T, I: ReactorInstant> IntoIterator
   }
 }
 
-pub(crate) struct WebTimersIteratorImpl<'a, T, I: ReactorInstant> {
+pub(crate) struct WebTimersIteratorImpl<'a, T> {
   data: &'a BTreeMap<WebTimerId, TimerData<T>>,
-  timers: btree_set::Iter<'a, TimerKey<I>>,
+  timers: btree_set::Iter<'a, TimerKey>,
 }
 
-impl<T, I: ReactorInstant> Iterator for WebTimersIteratorImpl<'_, T, I> {
+impl<'a, T> Iterator for WebTimersIteratorImpl<'a, T> {
   type Item = (u64, bool, bool);
   fn next(&mut self) -> Option<Self::Item> {
     loop {
@@ -153,65 +133,31 @@ impl<T, I: ReactorInstant> Iterator for WebTimersIteratorImpl<'_, T, I> {
   }
 }
 
-/// Like a Box<T> but without Uniqueness semantics, which
-/// cause issues with self-referential waker pointers under Stacked Borrows.
-#[repr(transparent)]
-struct OwnedPtr<T> {
-  ptr: *mut T,
-}
-
-impl<T> OwnedPtr<T> {
-  fn from_box(b: Box<T>) -> Self {
-    Self {
-      ptr: Box::into_raw(b),
-    }
-  }
-}
-
-impl<T> Deref for OwnedPtr<T> {
-  type Target = T;
-  fn deref(&self) -> &T {
-    unsafe { &*self.ptr }
-  }
-}
-
-impl<T> std::ops::DerefMut for OwnedPtr<T> {
-  fn deref_mut(&mut self) -> &mut T {
-    unsafe { &mut *self.ptr }
-  }
-}
-
-impl<T> Drop for OwnedPtr<T> {
-  fn drop(&mut self) {
-    unsafe {
-      let _ = Box::from_raw(self.ptr);
-    }
-  }
-}
-
-struct MutableSleep<Tmr: ReactorTimer> {
-  sleep: UnsafeCell<Option<Tmr>>,
+struct MutableSleep {
+  sleep: UnsafeCell<Option<Sleep>>,
   ready: Cell<bool>,
   external_waker: UnsafeCell<Option<Waker>>,
   internal_waker: Waker,
 }
 
-impl<Tmr: ReactorTimer + 'static> MutableSleep<Tmr> {
-  fn new() -> OwnedPtr<Self> {
-    unsafe {
-      let mut ptr = OwnedPtr::from_box(Box::new(MaybeUninit::<Self>::uninit()));
-      let raw = ptr.as_ptr();
-      ptr.write(MutableSleep {
-        sleep: Default::default(),
-        ready: Default::default(),
-        external_waker: Default::default(),
-        internal_waker: MutableSleepWaker::<Tmr> { inner: raw }.into_waker(),
-      });
-      std::mem::transmute(ptr)
-    }
+#[allow(clippy::borrowed_box)]
+impl MutableSleep {
+  fn new() -> Box<Self> {
+    let mut new = Box::new(MaybeUninit::<Self>::uninit());
+
+    new.write(MutableSleep {
+      sleep: Default::default(),
+      ready: Cell::default(),
+      external_waker: UnsafeCell::default(),
+      internal_waker: MutableSleepWaker {
+        inner: new.as_ptr(),
+      }
+      .into_waker(),
+    });
+    unsafe { std::mem::transmute(new) }
   }
 
-  fn poll_ready(&self, cx: &mut Context) -> Poll<()> {
+  fn poll_ready(self: &Box<Self>, cx: &mut Context) -> Poll<()> {
     if self.ready.take() {
       Poll::Ready(())
     } else {
@@ -223,19 +169,6 @@ impl<Tmr: ReactorTimer + 'static> MutableSleep<Tmr> {
         if !external.will_wake(waker) {
           external.clone_from(waker);
         }
-
-        // We do a manual deadline check here. The timer wheel may not immediately check the deadline if the
-        // executor was blocked.
-        // Skip this check under Miri as it interferes with time simulation.
-        #[cfg(not(miri))]
-        {
-          let sleep = unsafe { self.sleep.get().as_mut().unwrap_unchecked() };
-          if let Some(sleep) = sleep
-            && Tmr::Instant::now() >= sleep.deadline()
-          {
-            return Poll::Ready(());
-          }
-        }
         Poll::Pending
       } else {
         *external = Some(cx.waker().clone());
@@ -244,17 +177,16 @@ impl<Tmr: ReactorTimer + 'static> MutableSleep<Tmr> {
     }
   }
 
-  fn clear(&self) {
+  fn clear(self: &Box<Self>) {
     unsafe {
       *self.sleep.get() = None;
     }
-    self.ready.set(false);
   }
 
-  fn change(&self, timer: Tmr) {
+  fn change(self: &Box<Self>, instant: Instant) {
     let pin = unsafe {
-      // First replace the current timer
-      *self.sleep.get() = Some(timer);
+      // First replace the current sleep
+      *self.sleep.get() = Some(tokio::time::sleep_until(instant));
 
       // Then get ourselves a Pin to this
       Pin::new_unchecked(
@@ -278,20 +210,15 @@ impl<Tmr: ReactorTimer + 'static> MutableSleep<Tmr> {
 }
 
 #[repr(transparent)]
-struct MutableSleepWaker<Tmr: ReactorTimer> {
-  inner: *const MutableSleep<Tmr>,
+#[derive(Clone)]
+struct MutableSleepWaker {
+  inner: *const MutableSleep,
 }
 
-impl<Tmr: ReactorTimer> Clone for MutableSleepWaker<Tmr> {
-  fn clone(&self) -> Self {
-    MutableSleepWaker { inner: self.inner }
-  }
-}
+unsafe impl Send for MutableSleepWaker {}
+unsafe impl Sync for MutableSleepWaker {}
 
-unsafe impl<Tmr: ReactorTimer> Send for MutableSleepWaker<Tmr> {}
-unsafe impl<Tmr: ReactorTimer> Sync for MutableSleepWaker<Tmr> {}
-
-impl<Tmr: ReactorTimer> WakeRef for MutableSleepWaker<Tmr> {
+impl WakeRef for MutableSleepWaker {
   fn wake_by_ref(&self) {
     unsafe {
       let this = self.inner.as_ref().unwrap_unchecked();
@@ -304,17 +231,17 @@ impl<Tmr: ReactorTimer> WakeRef for MutableSleepWaker<Tmr> {
   }
 }
 
-impl<Tmr: ReactorTimer> Wake for MutableSleepWaker<Tmr> {
+impl Wake for MutableSleepWaker {
   fn wake(self) {
     self.wake_by_ref()
   }
 }
 
-impl<Tmr: ReactorTimer> Drop for MutableSleepWaker<Tmr> {
+impl Drop for MutableSleepWaker {
   fn drop(&mut self) {}
 }
 
-unsafe impl<Tmr: ReactorTimer> ViaRawPointer for MutableSleepWaker<Tmr> {
+unsafe impl ViaRawPointer for MutableSleepWaker {
   type Target = ();
 
   fn into_raw(self) -> *mut () {
@@ -326,10 +253,10 @@ unsafe impl<Tmr: ReactorTimer> ViaRawPointer for MutableSleepWaker<Tmr> {
   }
 }
 
-impl<T: Clone, R: Reactor> WebTimers<T, R> {
+impl<T: Clone> WebTimers<T> {
   /// Returns an internal iterator that locks the internal data structures for the period
   /// of iteration. Calling other methods on this collection will cause a panic.
-  pub(crate) fn iter(&self) -> WebTimersIterator<'_, T, R::Instant> {
+  pub(crate) fn iter(&self) -> WebTimersIterator<T> {
     WebTimersIterator {
       data: self.data_map.borrow(),
       timers: self.timers.borrow(),
@@ -340,9 +267,10 @@ impl<T: Clone, R: Reactor> WebTimers<T, R> {
   pub fn ref_timer(&self, id: WebTimerId) {
     if let Some(TimerData { unrefd, .. }) =
       self.data_map.borrow_mut().get_mut(&id)
-      && std::mem::replace(unrefd, false)
     {
-      self.unrefd_count.set(self.unrefd_count.get() - 1);
+      if std::mem::replace(unrefd, false) {
+        self.unrefd_count.set(self.unrefd_count.get() - 1);
+      }
     }
   }
 
@@ -350,9 +278,10 @@ impl<T: Clone, R: Reactor> WebTimers<T, R> {
   pub fn unref_timer(&self, id: WebTimerId) {
     if let Some(TimerData { unrefd, .. }) =
       self.data_map.borrow_mut().get_mut(&id)
-      && !std::mem::replace(unrefd, true)
     {
-      self.unrefd_count.set(self.unrefd_count.get() + 1);
+      if !std::mem::replace(unrefd, true) {
+        self.unrefd_count.set(self.unrefd_count.get() + 1);
+      }
     }
   }
 
@@ -389,20 +318,15 @@ impl<T: Clone, R: Reactor> WebTimers<T, R> {
     self.next_id.set(id);
 
     let mut timers = self.timers.borrow_mut();
-    let deadline = self
-      .reactor
-      .now()
+    let deadline = Instant::now()
       .checked_add(Duration::from_millis(timeout_ms))
       .unwrap();
-    match timers.first() {
-      Some(TimerKey(k, ..)) => {
-        if &deadline < k {
-          self.sleep.change(self.reactor.timer(deadline));
-        }
+    if let Some(TimerKey(k, ..)) = timers.first() {
+      if &deadline < k {
+        self.sleep.change(deadline);
       }
-      _ => {
-        self.sleep.change(self.reactor.timer(deadline));
-      }
+    } else {
+      self.sleep.change(deadline);
     }
 
     let timer_type = if repeat {
@@ -430,68 +354,69 @@ impl<T: Clone, R: Reactor> WebTimers<T, R> {
   /// with the given ID was found.
   pub fn cancel_timer(&self, timer: u64) -> Option<T> {
     let mut data_map = self.data_map.borrow_mut();
-    match data_map.remove(&timer) {
-      Some(TimerData {
-        data,
-        unrefd,
-        high_res,
-      }) => {
-        if data_map.is_empty() {
-          // When the # of running timers hits zero, clear the timer tree.
-          // When debug assertions are enabled, we do a consistency check.
-          debug_assert_eq!(self.unrefd_count.get(), if unrefd { 1 } else { 0 });
-          #[cfg(any(windows, test))]
-          debug_assert_eq!(self.high_res_timer_lock.is_locked(), high_res);
-          self.high_res_timer_lock.clear();
-          self.unrefd_count.set(0);
-          self.timers.borrow_mut().clear();
-          self.sleep.clear();
-        } else {
-          self.high_res_timer_lock.maybe_unlock(high_res);
-          if unrefd {
-            self.unrefd_count.set(self.unrefd_count.get() - 1);
-          }
+    if let Some(TimerData {
+      data,
+      unrefd,
+      high_res,
+    }) = data_map.remove(&timer)
+    {
+      if data_map.is_empty() {
+        // When the # of running timers hits zero, clear the timer tree.
+        // When debug assertions are enabled, we do a consistency check.
+        debug_assert_eq!(self.unrefd_count.get(), if unrefd { 1 } else { 0 });
+        #[cfg(any(windows, test))]
+        debug_assert_eq!(self.high_res_timer_lock.is_locked(), high_res);
+        self.high_res_timer_lock.clear();
+        self.unrefd_count.set(0);
+        self.timers.borrow_mut().clear();
+        self.sleep.clear();
+      } else {
+        self.high_res_timer_lock.maybe_unlock(high_res);
+        if unrefd {
+          self.unrefd_count.set(self.unrefd_count.get() - 1);
         }
-        Some(data)
       }
-      _ => None,
+      Some(data)
+    } else {
+      None
     }
   }
 
   /// Poll for any timers that have completed.
-  ///
-  /// Returns the IDs and [`TimerType`]s of expired timers. The associated
-  /// data must be retrieved per-timer via
-  /// [`take_fired_timer`](Self::take_fired_timer), which allows
-  /// `cancel_timer` to prevent dispatch of timers that expired in the
-  /// same batch.
-  pub fn poll_timers(&self, cx: &mut Context) -> Poll<Vec<(u64, TimerType)>> {
+  pub fn poll_timers(&self, cx: &mut Context) -> Poll<Vec<(u64, T)>> {
     ready!(self.sleep.poll_ready(cx));
-    let now = R::Instant::now();
+    let now = Instant::now();
     let mut timers = self.timers.borrow_mut();
-    let data = self.data_map.borrow();
+    let mut data = self.data_map.borrow_mut();
     let mut output = vec![];
-    let mut fired_once_count: usize = 0;
 
     let mut split = timers.split_off(&TimerKey(now, 0, TimerType::Once, false));
     std::mem::swap(&mut split, &mut timers);
     for TimerKey(_, id, timer_type, is_system_timer) in split {
-      if !data.contains_key(&id) {
-        continue; // tombstone
+      if let TimerType::Repeat(interval) = timer_type {
+        if let Some(TimerData { data, .. }) = data.get(&id) {
+          output.push((id, data.clone()));
+          timers.insert(TimerKey(
+            now
+              .checked_add(Duration::from_millis(interval.into()))
+              .unwrap(),
+            id,
+            timer_type,
+            is_system_timer,
+          ));
+        }
+      } else if let Some(TimerData {
+        data,
+        unrefd,
+        high_res,
+      }) = data.remove(&id)
+      {
+        self.high_res_timer_lock.maybe_unlock(high_res);
+        if unrefd {
+          self.unrefd_count.set(self.unrefd_count.get() - 1);
+        }
+        output.push((id, data));
       }
-      if let TimerType::Repeat(interval) = &timer_type {
-        timers.insert(TimerKey(
-          now
-            .checked_add(Duration::from_millis((*interval).into()))
-            .unwrap(),
-          id,
-          timer_type.clone(),
-          is_system_timer,
-        ));
-      } else {
-        fired_once_count += 1;
-      }
-      output.push((id, timer_type));
     }
 
     // In-effective poll, run a front-compaction and try again later
@@ -507,64 +432,31 @@ impl<T: Clone, R: Reactor> WebTimers<T, R> {
         }
       }
       if let Some(TimerKey(k, ..)) = timers.first() {
-        self.sleep.change(self.reactor.timer(*k));
+        self.sleep.change(*k);
       }
       return Poll::Pending;
     }
 
-    // Adjust for fired-once timers whose data is still in data_map
-    // (it will be removed by take_fired_timer).
-    let pending_data_count = data.len() - fired_once_count;
-
-    if pending_data_count == 0 {
-      // No more pending timers; clear the tree and sleep.
+    if data.is_empty() {
+      // When the # of running timers hits zero, clear the timer tree.
       if !timers.is_empty() {
         timers.clear();
+        self.sleep.clear();
       }
-      self.sleep.clear();
     } else {
-      // Run compaction when there are enough tombstones to justify cleanup.
-      let tombstone_count = timers.len() - pending_data_count;
-      if tombstone_count > COMPACTION_MINIMUM {
+      // If we have more tombstones than data, and tombstones are >
+      // COMPACTION_MINIMUM, run a compaction.
+      const COMPACTION_MINIMUM: usize = 16;
+      let tombstone_count = timers.len() - data.len();
+      if tombstone_count > data.len() && tombstone_count > COMPACTION_MINIMUM {
         timers.retain(|k| data.contains_key(&k.1));
       }
       if let Some(TimerKey(k, ..)) = timers.first() {
-        self.sleep.change(self.reactor.timer(*k));
+        self.sleep.change(*k);
       }
     }
 
     Poll::Ready(output)
-  }
-
-  /// Extracts the data for a previously-fired timer. Returns `None` if
-  /// the timer was cancelled between [`poll_timers`](Self::poll_timers)
-  /// and this call.
-  pub fn take_fired_timer(&self, id: u64, timer_type: &TimerType) -> Option<T> {
-    match timer_type {
-      TimerType::Repeat(_) => {
-        self.data_map.borrow().get(&id).map(|td| td.data.clone())
-      }
-      TimerType::Once => {
-        let mut data = self.data_map.borrow_mut();
-        let TimerData {
-          data: d,
-          unrefd,
-          high_res,
-        } = data.remove(&id)?;
-        if data.is_empty() {
-          self.high_res_timer_lock.clear();
-          self.unrefd_count.set(0);
-          self.timers.borrow_mut().clear();
-          self.sleep.clear();
-        } else {
-          self.high_res_timer_lock.maybe_unlock(high_res);
-          if unrefd {
-            self.unrefd_count.set(self.unrefd_count.get() - 1);
-          }
-        }
-        Some(d)
-      }
-    }
   }
 
   /// Is this set of timers empty?
@@ -603,7 +495,7 @@ impl<T: Clone, R: Reactor> WebTimers<T, R> {
 
 #[cfg(windows)]
 #[link(name = "winmm")]
-unsafe extern "C" {
+extern "C" {
   fn timeBeginPeriod(n: u32);
   fn timeEndPeriod(n: u32);
 }
@@ -697,12 +589,8 @@ impl HighResTimerLock {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::reactor_tokio::TokioReactor;
+  use futures::future::poll_fn;
   use rstest::rstest;
-  use std::future::Future;
-  use std::future::poll_fn;
-
-  type TestTimers = WebTimers<(), TokioReactor>;
 
   /// Miri is way too slow here on some of the larger tests.
   const TEN_THOUSAND: u64 = if cfg!(miri) { 100 } else { 10_000 };
@@ -716,20 +604,17 @@ mod tests {
     runtime.block_on(f)
   }
 
-  async fn poll_all(timers: &TestTimers) -> Vec<u64> {
+  async fn poll_all(timers: &WebTimers<()>) -> Vec<(u64, ())> {
     timers.assert_consistent();
     let len = timers.len();
     let mut v = vec![];
     while !timers.is_empty() {
-      let batch = poll_fn(|cx| {
+      let mut batch = poll_fn(|cx| {
         timers.assert_consistent();
         timers.poll_timers(cx)
       })
       .await;
-      for (id, timer_type) in &batch {
-        timers.take_fired_timer(*id, timer_type);
-      }
-      v.extend(batch.into_iter().map(|(id, _)| id));
+      v.append(&mut batch);
       #[allow(clippy::print_stderr)]
       {
         eprintln!(
@@ -745,73 +630,10 @@ mod tests {
     v
   }
 
-  /// This test attempts to mimic a memory leak fix in the timer compaction logic.
-  /// See https://github.com/denoland/deno/issues/27925
-  ///
-  /// The leak happens when there are enough tombstones to justify cleanup
-  /// (tombstone_count > COMPACTION_MINIMUM) but there are also more active timers
-  /// than tombstones (tombstone_count <= data.len()). In this scenario, the original
-  /// condition won't trigger compaction, allowing tombstones to accumulate.
-  #[test]
-  fn test_timer_tombstone_memory_leak() {
-    const ACTIVE_TIMERS: usize = 100;
-    const TOMBSTONES: usize = 30; // > COMPACTION_MINIMUM but < ACTIVE_TIMERS
-    const CLEANUP_THRESHOLD: usize = 5; // Threshold to determine if compaction happened
-    async_test(async {
-      let timers = TestTimers::default();
-
-      // Create mostly long-lived timers, with a few immediate ones
-      // The immediate timers ensure poll_timers returns non-empty output
-      // which prevents the front-compaction mechanism from cleaning up tombstones
-      let mut active_timer_ids = Vec::with_capacity(ACTIVE_TIMERS);
-      for i in 0..ACTIVE_TIMERS {
-        let timeout = if i < CLEANUP_THRESHOLD { 1 } else { 10000 };
-        active_timer_ids.push(timers.queue_timer(timeout, ()));
-      }
-
-      // Create and immediately cancel timers to generate tombstones
-      for _ in 0..TOMBSTONES {
-        let id = timers.queue_timer(10000, ());
-        timers.cancel_timer(id);
-      }
-
-      let count_tombstones =
-        || timers.timers.borrow().len() - timers.data_map.borrow().len();
-      let initial_tombstones = count_tombstones();
-
-      // Verify test setup is correct
-      assert!(
-        initial_tombstones > COMPACTION_MINIMUM,
-        "Test requires tombstones > COMPACTION_MINIMUM"
-      );
-      assert!(
-        initial_tombstones <= ACTIVE_TIMERS,
-        "Test requires tombstones <= active_timers"
-      );
-
-      // Poll timers to trigger potential compaction
-      let fired = poll_fn(|cx| timers.poll_timers(cx)).await;
-      for (id, timer_type) in &fired {
-        timers.take_fired_timer(*id, timer_type);
-      }
-
-      let remaining_tombstones = count_tombstones();
-
-      for id in active_timer_ids {
-        timers.cancel_timer(id);
-      }
-
-      assert!(
-        remaining_tombstones < CLEANUP_THRESHOLD,
-        "Memory leak: Tombstones not cleaned up"
-      );
-    });
-  }
-
   #[test]
   fn test_timer() {
     async_test(async {
-      let timers = TestTimers::default();
+      let timers = WebTimers::<()>::default();
       let _a = timers.queue_timer(1, ());
 
       let v = poll_all(&timers).await;
@@ -822,7 +644,7 @@ mod tests {
   #[test]
   fn test_high_res_lock() {
     async_test(async {
-      let timers = TestTimers::default();
+      let timers = WebTimers::<()>::default();
       assert!(!timers.high_res_timer_lock.is_locked());
       let _a = timers.queue_timer(1, ());
       assert!(timers.high_res_timer_lock.is_locked());
@@ -837,7 +659,7 @@ mod tests {
   #[test]
   fn test_timer_cancel_1(#[values(0, 1, 2, 3)] which: u64) {
     async_test(async {
-      let timers = TestTimers::default();
+      let timers = WebTimers::<()>::default();
       for i in 0..4 {
         let id = timers.queue_timer(i * 25, ());
         if i == which {
@@ -855,7 +677,7 @@ mod tests {
   #[test]
   fn test_timer_cancel_2(#[values(0, 1, 2)] which: u64) {
     async_test(async {
-      let timers = TestTimers::default();
+      let timers = WebTimers::<()>::default();
       for i in 0..4 {
         let id = timers.queue_timer(i * 25, ());
         if i == which || i == which + 1 {
@@ -872,7 +694,7 @@ mod tests {
   #[test]
   fn test_timers_10_random() {
     async_test(async {
-      let timers = TestTimers::default();
+      let timers = WebTimers::<()>::default();
       for i in 0..10 {
         timers.queue_timer((i % 3) * 10, ());
       }
@@ -885,7 +707,7 @@ mod tests {
   #[test]
   fn test_timers_10_random_cancel() {
     async_test(async {
-      let timers = TestTimers::default();
+      let timers = WebTimers::<()>::default();
       for i in 0..10 {
         let id = timers.queue_timer((i % 3) * 10, ());
         timers.cancel_timer(id);
@@ -900,7 +722,7 @@ mod tests {
   #[test]
   fn test_timers_10_random_cancel_after(#[values(true, false)] reverse: bool) {
     async_test(async {
-      let timers = TestTimers::default();
+      let timers = WebTimers::<()>::default();
       let mut ids = vec![];
       for i in 0..2 {
         ids.push(timers.queue_timer((i % 3) * 10, ()));
@@ -921,7 +743,7 @@ mod tests {
   #[test]
   fn test_timers_10() {
     async_test(async {
-      let timers = TestTimers::default();
+      let timers = WebTimers::<()>::default();
       for _i in 0..10 {
         timers.queue_timer(1, ());
       }
@@ -934,7 +756,7 @@ mod tests {
   #[test]
   fn test_timers_10_000_random() {
     async_test(async {
-      let timers = TestTimers::default();
+      let timers = WebTimers::<()>::default();
       for i in 0..TEN_THOUSAND {
         timers.queue_timer(i % 10, ());
       }
@@ -949,7 +771,7 @@ mod tests {
   #[test]
   fn test_timers_cancel_first() {
     async_test(async {
-      let timers = TestTimers::default();
+      let timers = WebTimers::<()>::default();
       let mut ids = vec![];
       for _ in 0..TEN_THOUSAND {
         ids.push(timers.queue_timer(1, ()));
@@ -968,7 +790,7 @@ mod tests {
   #[test]
   fn test_timers_10_000_cancel_most() {
     async_test(async {
-      let timers = TestTimers::default();
+      let timers = WebTimers::<()>::default();
       let mut ids = vec![];
       for i in 0..TEN_THOUSAND {
         ids.push(timers.queue_timer(i % 100, ()));
@@ -990,7 +812,7 @@ mod tests {
   #[test]
   fn test_chaos(#[values(42, 99, 1000)] seed: u64) {
     async_test(async {
-      let timers = TestTimers::default();
+      let timers = WebTimers::<()>::default();
       fastrand::seed(seed);
 
       let mut count = 0;

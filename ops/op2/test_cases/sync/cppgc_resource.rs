@@ -1,19 +1,11 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 #![deny(warnings)]
 deno_ops_compile_test_runner::prelude!();
 use deno_core::GarbageCollected;
-use deno_core::v8;
 
 struct Wrap;
 
-unsafe impl GarbageCollected for Wrap {
-  fn trace(&self, _visitor: &mut v8::cppgc::Visitor) {}
-
-  fn get_name(&self) -> &'static std::ffi::CStr {
-    c"Wrap"
-  }
-}
+impl GarbageCollected for Wrap {}
 
 #[op2(fast)]
 fn op_cppgc_object(#[cppgc] _resource: &Wrap) {}
@@ -33,8 +25,8 @@ fn op_use_cppgc_object(#[cppgc] _wrap: &Wrap) {}
 #[op2]
 #[cppgc]
 fn op_make_cppgc_object_option() -> Option<Wrap> {
-  Some(Wrap)
+    Some(Wrap)
 }
 
 #[op2(fast)]
-fn op_use_cppgc_object_option(#[cppgc] _wrap: &Wrap) {}
+fn op_use_cppgc_object_option(#[cppgc] _wrap: &Wrap)  {}

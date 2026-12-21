@@ -1,4 +1,4 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 
 // Based on https://github.com/nodejs/node/blob/889ad35d3d41e376870f785b0c1b669cb732013d/lib/internal/per_context/primordials.js
 // Copyright Joyent, Inc. and other Node contributors.
@@ -523,6 +523,8 @@
       SafePromise.all(arrayToSafePromiseIterable(values)).then(a, b)
     );
 
+  // NOTE: Uncomment the following functions when you need to use them
+
   // /**
   //  * Creates a Promise that is resolved with an array of results when all
   //  * of the provided Promises resolve or reject.
@@ -530,12 +532,12 @@
   //  * @param {Array<T | PromiseLike<T>>} values
   //  * @returns {Promise<PromiseSettledResult<T>[]>}
   //  */
-  primordials.SafePromiseAllSettled = (values) =>
-    // Wrapping on a new Promise is necessary to not expose the SafePromise
-    // prototype to user-land.
-    new Promise((a, b) =>
-      SafePromise.allSettled(arrayToSafePromiseIterable(values)).then(a, b)
-    );
+  // primordials.SafePromiseAllSettled = (values) =>
+  //   // Wrapping on a new Promise is necessary to not expose the SafePromise
+  //   // prototype to user-land.
+  //   new Promise((a, b) =>
+  //     SafePromise.allSettled(arrayToSafePromiseIterable(values)).then(a, b)
+  //   );
 
   // /**
   //  * The any function returns a promise that is fulfilled by the first given
@@ -547,12 +549,12 @@
   //  * @param {T} values
   //  * @returns {Promise<Awaited<T[number]>>}
   //  */
-  primordials.SafePromiseAny = (values) =>
-    // Wrapping on a new Promise is necessary to not expose the SafePromise
-    // prototype to user-land.
-    new Promise((a, b) =>
-      SafePromise.any(arrayToSafePromiseIterable(values)).then(a, b)
-    );
+  // primordials.SafePromiseAny = (values) =>
+  //   // Wrapping on a new Promise is necessary to not expose the SafePromise
+  //   // prototype to user-land.
+  //   new Promise((a, b) =>
+  //     SafePromise.any(arrayToSafePromiseIterable(values)).then(a, b)
+  //   );
 
   // /**
   //  * Creates a Promise that is resolved or rejected when any of the provided
@@ -561,12 +563,12 @@
   //  * @param {T} values
   //  * @returns {Promise<Awaited<T[number]>>}
   //  */
-  primordials.SafePromiseRace = (values) =>
-    // Wrapping on a new Promise is necessary to not expose the SafePromise
-    // prototype to user-land.
-    new Promise((a, b) =>
-      SafePromise.race(arrayToSafePromiseIterable(values)).then(a, b)
-    );
+  // primordials.SafePromiseRace = (values) =>
+  //   // Wrapping on a new Promise is necessary to not expose the SafePromise
+  //   // prototype to user-land.
+  //   new Promise((a, b) =>
+  //     SafePromise.race(arrayToSafePromiseIterable(values)).then(a, b)
+  //   );
 
   /**
    * Attaches a callback that is invoked when the Promise is settled (fulfilled or

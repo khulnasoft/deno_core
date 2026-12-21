@@ -1,21 +1,18 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 use proc_macro2::Ident;
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
 use quote::format_ident;
 use quote::quote;
 use std::iter::zip;
+use syn::parse2;
+use syn::parse_str;
+use syn::spanned::Spanned;
 use syn::FnArg;
 use syn::ItemFn;
 use syn::Lifetime;
 use syn::LifetimeParam;
 use syn::Type;
-use syn::parse::Parser;
-use syn::parse_str;
-use syn::parse2;
-use syn::punctuated::Punctuated;
-use syn::spanned::Spanned;
 use thiserror::Error;
 
 use self::config::MacroConfig;
@@ -23,11 +20,11 @@ use self::dispatch_async::generate_dispatch_async;
 use self::dispatch_fast::generate_dispatch_fast;
 use self::dispatch_slow::generate_dispatch_slow;
 use self::generator_state::GeneratorState;
-use self::signature::Arg;
-use self::signature::SignatureError;
 use self::signature::is_attribute_special;
 use self::signature::parse_signature;
-use self::signature_retval::RetVal;
+use self::signature::Arg;
+use self::signature::RetVal;
+use self::signature::SignatureError;
 
 pub mod config;
 pub mod dispatch_async;
@@ -35,66 +32,17 @@ pub mod dispatch_fast;
 pub mod dispatch_shared;
 pub mod dispatch_slow;
 pub mod generator_state;
-pub mod object_wrap;
 pub mod signature;
 pub mod signature_retval;
 
 #[derive(Debug, Error)]
-#[error("{kind}")]
-pub struct Op2Error {
-  span: Option<Span>,
-  kind: Op2ErrorKind,
-}
-
-impl Op2Error {
-  pub fn new(kind: Op2ErrorKind) -> Self {
-    Self { span: None, kind }
-  }
-
-  pub fn with_span(span: Span, kind: Op2ErrorKind) -> Self {
-    Self {
-      span: Some(span),
-      kind,
-    }
-  }
-
-  /// Set the span if one isn't already present.
-  pub fn with_default_span(mut self, span: Span) -> Self {
-    if self.span.is_none() {
-      self.span = Some(span);
-    }
-    self
-  }
-}
-
-impl From<Op2ErrorKind> for Op2Error {
-  fn from(kind: Op2ErrorKind) -> Self {
-    Self::new(kind)
-  }
-}
-
-impl From<syn::Error> for Op2Error {
-  fn from(err: syn::Error) -> Self {
-    Op2Error::with_span(err.span(), Op2ErrorKind::ParseError(err))
-  }
-}
-
-impl From<V8SignatureMappingError> for Op2Error {
-  fn from(err: V8SignatureMappingError) -> Self {
-    Op2Error::new(Op2ErrorKind::V8SignatureMappingError(err))
-  }
-}
-
-impl From<SignatureError> for Op2Error {
-  fn from(err: SignatureError) -> Self {
-    Op2Error::new(Op2ErrorKind::SignatureError(err))
-  }
-}
-
-#[derive(Debug, Error)]
-pub enum Op2ErrorKind {
+pub enum Op2Error {
+  #[error("Failed to match a pattern for '{0}': (input was '{1}')")]
+  PatternMatchFailed(&'static str, String),
+  #[error("Invalid attribute: '{0}'")]
+  InvalidAttribute(String),
   #[error("Failed to parse syntax tree")]
-  ParseError(#[source] syn::Error),
+  ParseError(#[from] syn::Error),
   #[error("Failed to map signature to V8")]
   V8SignatureMappingError(#[from] V8SignatureMappingError),
   #[error("Failed to parse signature")]
@@ -105,60 +53,25 @@ pub enum Op2ErrorKind {
   ShouldBeFast,
   #[error("This op is not fast-compatible and should not be marked as ({0})")]
   ShouldNotBeFast(&'static str),
-  #[error("Only one constructor is allowed per object")]
-  MultipleConstructors,
-  #[error("Only identifiers are supported in impl blocks")]
-  NonIdentifierImplBlock,
-}
-
-impl From<syn::Error> for Op2ErrorKind {
-  fn from(err: syn::Error) -> Self {
-    Op2ErrorKind::ParseError(err)
-  }
-}
-
-impl From<Op2Error> for syn::Error {
-  fn from(value: Op2Error) -> Self {
-    match value.kind {
-      Op2ErrorKind::ParseError(syn_err) => {
-        // Pass through the original syn::Error with its span chain intact
-        syn_err
-      }
-      Op2ErrorKind::SignatureError(sig_err) => {
-        // Use SignatureError's own From<SignatureError> for syn::Error which preserves spans
-        sig_err.into()
-      }
-      Op2ErrorKind::V8SignatureMappingError(v8_err) => {
-        // Use V8SignatureMappingError's own From impl which preserves spans
-        v8_err.into()
-      }
-      kind => {
-        let span = value.span.unwrap_or(Span::call_site());
-        syn::Error::new(span, kind.to_string())
-      }
-    }
-  }
+  #[error("This op is async and should be marked as (async)")]
+  ShouldBeAsync,
+  #[error("This op is not async and should not be marked as (async)")]
+  ShouldNotBeAsync,
+  #[error("Only one fast alternative is supported in fast(...) at this time")]
+  TooManyFastAlternatives,
+  #[error("The flags for this attribute were not sorted alphabetically. They should be listed as '({0})'.")]
+  ImproperlySortedAttribute(String),
 }
 
 #[derive(Debug, Error)]
 #[allow(clippy::enum_variant_names)]
 pub enum V8SignatureMappingError {
-  #[error("Unable to map return value {2:?} to {1}")]
-  NoRetValMapping(Span, V8MappingError, Box<RetVal>),
-  #[error("Unable to map argument {2:?} to {1}")]
-  NoArgMapping(Span, V8MappingError, Box<Arg>),
-}
-
-impl From<V8SignatureMappingError> for syn::Error {
-  fn from(value: V8SignatureMappingError) -> Self {
-    let msg = value.to_string();
-    let span = match &value {
-      V8SignatureMappingError::NoRetValMapping(span, _, _) => *span,
-      V8SignatureMappingError::NoArgMapping(span, _, _) => *span,
-    };
-
-    syn::Error::new(span, msg)
-  }
+  #[error("Unable to map return value {1:?} to {0}")]
+  NoRetValMapping(V8MappingError, RetVal),
+  #[error("Unable to map argument {1:?} to {0}")]
+  NoArgMapping(V8MappingError, Arg),
+  #[error("Unable to map self")]
+  NoSelfMapping(V8MappingError),
 }
 
 pub type V8MappingError = &'static str;
@@ -168,44 +81,17 @@ pub(crate) fn op2(
   attr: TokenStream,
   item: TokenStream,
 ) -> Result<TokenStream, Op2Error> {
-  let func = match parse2::<ItemFn>(item.clone()) {
-    Ok(func) => func,
-    Err(fn_err) => match parse2::<syn::ItemImpl>(item) {
-      Ok(impl_block) => {
-        return object_wrap::generate_impl_ops(attr, impl_block);
-      }
-      Err(impl_err) => {
-        let mut err = syn::Error::new(
-          fn_err.span(),
-          "Expected a function or impl block for #[op2]",
-        );
-        err.combine(fn_err);
-        err.combine(impl_err);
-        return Err(err.into());
-      }
-    },
-  };
-
-  let span = attr.span();
-
-  let metas =
-    Punctuated::<config::CustomMeta, syn::Token![,]>::parse_terminated
-      .parse2(attr)?
-      .into_iter()
-      .collect::<Vec<_>>();
-
-  let config = MacroConfig::from_metas(span, metas)?;
-
+  let func = parse2::<ItemFn>(item)?;
+  let config = MacroConfig::from_tokens(attr)?;
   generate_op2(config, func)
 }
 
-pub(crate) fn generate_op2(
+fn generate_op2(
   config: MacroConfig,
-  mut func: ItemFn,
+  func: ItemFn,
 ) -> Result<TokenStream, Op2Error> {
   // Create a copy of the original function, named "call"
   let call = Ident::new("call", Span::call_site());
-  let orig_name = func.sig.ident.clone();
   let mut op_fn = func.clone();
   // Collect non-special attributes
   let attrs = op_fn
@@ -225,20 +111,13 @@ pub(crate) fn generate_op2(
     }
   }
 
-  if config.setter {
-    // Prepend "__set_" to the setter function name.
-    func.sig.ident = format_ident!("__set_{}", func.sig.ident);
-  } else if config.static_member {
-    func.sig.ident = format_ident!("__static_{}", func.sig.ident);
-  }
-  let sig_span = func.sig.span();
-  let signature = parse_signature(func.attrs, func.sig.clone())
-    .map_err(|e| Op2Error::from(e).with_default_span(sig_span))?;
-  for ident in &signature.lifetimes {
+  let signature = parse_signature(func.attrs, func.sig.clone())?;
+  if let Some(ident) = signature.lifetime.as_ref().map(|s| format_ident!("{s}"))
+  {
     op_fn.sig.generics.params.push(syn::GenericParam::Lifetime(
       LifetimeParam::new(Lifetime {
         apostrophe: op_fn.span(),
-        ident: ident.clone(),
+        ident,
       }),
     ));
   }
@@ -271,15 +150,15 @@ pub(crate) fn generate_op2(
     Ident::new("v8_fn_ptr_fast_metrics", Span::call_site());
   let fast_api_callback_options =
     Ident::new("fast_api_callback_options", Span::call_site());
-  let self_ty = if let Some(ref ty) = config.self_name {
-    ty.clone()
+  let self_ty = if let Some(ref ty) = config.method {
+    format_ident!("{ty}")
   } else {
     Ident::new("UNINIT", Span::call_site())
   };
 
-  let base_generator_state = GeneratorState {
+  let mut generator_state = GeneratorState {
     name,
-    args: args.clone(),
+    args,
     fn_args,
     scope,
     info,
@@ -290,8 +169,8 @@ pub(crate) fn generate_op2(
     result,
     retval,
     needs_args,
-    slow_function: slow_function.clone(),
-    slow_function_metrics: slow_function_metrics.clone(),
+    slow_function,
+    slow_function_metrics,
     fast_function,
     fast_function_metrics,
     promise_id,
@@ -299,65 +178,42 @@ pub(crate) fn generate_op2(
     moves: vec![],
     needs_retval: false,
     needs_scope: false,
-    needs_fast_isolate: false,
     needs_isolate: false,
     needs_opctx: false,
     needs_opstate: false,
-    needs_stack_trace: config.stack_trace,
     needs_js_runtime_state: false,
+    needs_fast_scope: false,
+    needs_fast_opctx: false,
     needs_fast_api_callback_options: false,
+    needs_fast_js_runtime_state: false,
     needs_self: config.method.is_some(),
-    use_this_cppgc: config.constructor,
-    try_unwrap_cppgc: if config.use_cppgc_base {
-      format_ident!("try_unwrap_cppgc_base_object")
-    } else {
-      format_ident!("try_unwrap_cppgc_object")
-    },
-    is_fake_async: config.fake_async,
   };
 
-  let mut slow_generator_state = base_generator_state.clone();
+  let name = func.sig.ident;
 
-  let rust_name = func.sig.ident;
-  let name = config
-    .rename
-    .as_deref()
-    .unwrap_or(&orig_name.to_string())
-    .to_string();
-  let name = Ident::new(&name, orig_name.span());
-
-  let slow_fn = if signature.ret_val.is_async() || config.fake_async {
-    generate_dispatch_async(&config, &mut slow_generator_state, &signature)
-      .map_err(|e| Op2Error::from(e).with_default_span(sig_span))?
+  let slow_fn = if signature.ret_val.is_async() {
+    generate_dispatch_async(&config, &mut generator_state, &signature)?
   } else {
-    generate_dispatch_slow(&config, &mut slow_generator_state, &signature)
-      .map_err(|e| Op2Error::from(e).with_default_span(sig_span))?
+    generate_dispatch_slow(&config, &mut generator_state, &signature)?
   };
-  let is_async = signature.ret_val.is_async() || config.fake_async;
+  let is_async = signature.ret_val.is_async();
   let is_reentrant = config.reentrant;
-  let no_side_effect = config.no_side_effects;
 
-  let mut fast_generator_state = base_generator_state.clone();
+  match (is_async, config.r#async) {
+    (true, false) => return Err(Op2Error::ShouldBeAsync),
+    (false, true) => return Err(Op2Error::ShouldNotBeAsync),
+    _ => {}
+  }
 
   let (fast_definition, fast_definition_metrics, fast_fn) =
-    match generate_dispatch_fast(&config, &mut fast_generator_state, &signature)
-      .map_err(|e| Op2Error::from(e).with_default_span(sig_span))?
-    {
+    match generate_dispatch_fast(&config, &mut generator_state, &signature)? {
       Some((fast_definition, fast_metrics_definition, fast_fn)) => {
-        if !config.fast
-          && !config.nofast
-          && config.fast_alternative.is_none()
-          && !config.getter
-          && !config.setter
-          && !config.fake_async
+        if !config.fast && !config.nofast && config.fast_alternatives.is_empty()
         {
-          return Err(Op2Error::with_span(
-            op_fn.sig.span(),
-            Op2ErrorKind::ShouldBeFast,
-          ));
+          return Err(Op2Error::ShouldBeFast);
         }
         // nofast requires the function to be valid for fast
-        if config.nofast || config.getter || config.setter {
+        if config.nofast {
           (quote!(None), quote!(None), quote!())
         } else {
           (
@@ -369,26 +225,22 @@ pub(crate) fn generate_op2(
       }
       None => {
         if config.fast {
-          return Err(Op2Error::with_span(
-            op_fn.sig.span(),
-            Op2ErrorKind::ShouldNotBeFast("fast"),
-          ));
+          return Err(Op2Error::ShouldNotBeFast("fast"));
         }
         if config.nofast {
-          return Err(Op2Error::with_span(
-            op_fn.sig.span(),
-            Op2ErrorKind::ShouldNotBeFast("nofast"),
-          ));
+          return Err(Op2Error::ShouldNotBeFast("nofast"));
         }
         (quote!(None), quote!(None), quote!())
       }
     };
 
-  let arg_count: usize = if let Some(required) = config.required {
-    required as usize + is_async as usize
-  } else {
-    args.len() + is_async as usize
-  };
+  let GeneratorState {
+    slow_function,
+    slow_function_metrics,
+    ..
+  } = &generator_state;
+
+  let arg_count: usize = generator_state.args.len() + is_async as usize;
   let vis = func.vis;
   let generic = signature
     .generic_bounds
@@ -398,67 +250,53 @@ pub(crate) fn generate_op2(
   let bound = signature
     .generic_bounds
     .values()
-    .map(|p| parse_str::<Type>(p))
-    .collect::<Result<Vec<_>, _>>()?;
+    .map(|p| parse_str::<Type>(p).expect("Failed to reparse type bounds"))
+    .collect::<Vec<_>>();
 
   let meta_key = signature.metadata.keys().collect::<Vec<_>>();
   let meta_value = signature.metadata.values().collect::<Vec<_>>();
   let op_fn_sig = &op_fn.sig;
   let callable = if let Some(ty) = config.method {
-    op_fn.vis = syn::Visibility::Inherited;
     let ident = format_ident!("{ty}");
     quote! {
-      trait Callable {
-        #op_fn_sig;
-      }
-      impl Callable for #ident {
-        #[allow(clippy::too_many_arguments)]
-        #(#attrs)*
-        #op_fn
-      }
+        trait Callable {
+          #op_fn_sig;
+        }
+        impl Callable for #ident {
+          #[inline(always)]
+          #(#attrs)*
+          #op_fn
+        }
     }
   } else {
     quote! {
-      impl <#(#generic : #bound),*> #rust_name <#(#generic),*> {
-        #[allow(clippy::too_many_arguments)]
+      impl <#(#generic : #bound),*> #name <#(#generic),*> {
+        #[inline(always)]
         #(#attrs)*
         #op_fn
       }
     }
   };
-
-  let accessor_type = if config.getter {
-    quote!(::deno_core::AccessorType::Getter)
-  } else if config.setter {
-    quote!(::deno_core::AccessorType::Setter)
-  } else {
-    quote!(::deno_core::AccessorType::None)
-  };
-
-  let symbol_for = config.symbol;
 
   Ok(quote! {
     #[allow(non_camel_case_types)]
-    #vis const fn #rust_name <#(#generic : #bound),*> () -> ::deno_core::_ops::OpDecl {
+    #vis const fn #name <#(#generic : #bound),*> () -> ::deno_core::_ops::OpDecl {
       #[allow(non_camel_case_types)]
       #(#attrs)*
-      #vis struct #rust_name <#(#generic),*> {
+      #vis struct #name <#(#generic),*> {
         // We need to mark these type parameters as used, so we use a PhantomData
         _unconstructable: ::std::marker::PhantomData<(#(#generic),*)>
       }
 
-      impl <#(#generic : #bound),*> ::deno_core::_ops::Op for #rust_name <#(#generic),*> {
+      impl <#(#generic : #bound),*> ::deno_core::_ops::Op for #name <#(#generic),*> {
         const NAME: &'static str = stringify!(#name);
         const DECL: ::deno_core::_ops::OpDecl = ::deno_core::_ops::OpDecl::new_internal_op2(
           /*name*/ ::deno_core::__op_name_fast!(#name),
           /*is_async*/ #is_async,
           /*is_reentrant*/ #is_reentrant,
-          /*symbol_for*/ #symbol_for,
           /*arg_count*/ #arg_count as u8,
-          /*no_side_effect*/ #no_side_effect,
           /*slow_fn*/ Self::#slow_function as _,
           /*slow_fn_metrics*/ Self::#slow_function_metrics as _,
-          /*accessor_type*/ #accessor_type,
           /*fast_fn*/ #fast_definition,
           /*fast_fn_metrics*/ #fast_definition_metrics,
           /*metadata*/ ::deno_core::OpMetadata {
@@ -468,9 +306,9 @@ pub(crate) fn generate_op2(
         );
       }
 
-      impl <#(#generic : #bound),*> #rust_name <#(#generic),*> {
+      impl <#(#generic : #bound),*> #name <#(#generic),*> {
         pub const fn name() -> &'static str {
-          <Self as deno_core::_ops::Op>::NAME
+          stringify!(#name)
         }
 
         #fast_fn
@@ -479,20 +317,9 @@ pub(crate) fn generate_op2(
 
       #callable
 
-      <#rust_name <#(#generic),*>  as ::deno_core::_ops::Op>::DECL
+      <#name <#(#generic),*>  as ::deno_core::_ops::Op>::DECL
     }
   })
-}
-
-fn combine_err(e: syn::Error, msg: String) -> syn::Error {
-  let mut outer = syn::Error::new(e.span(), msg);
-  outer.combine(e);
-  outer
-}
-
-mod kw {
-  syn::custom_keyword!(base);
-  syn::custom_keyword!(inherit);
 }
 
 #[cfg(test)]
@@ -501,30 +328,8 @@ mod tests {
   use pretty_assertions::assert_eq;
   use quote::ToTokens;
   use std::path::PathBuf;
+  use syn::File;
   use syn::Item;
-
-  fn to_attr_input(op2_attr: syn::Attribute) -> TokenStream {
-    match op2_attr.meta {
-      syn::Meta::Path(_) => quote!(),
-      syn::Meta::List(meta_list) => meta_list.tokens,
-      syn::Meta::NameValue(_) => panic!("unexpected op2 invocation"),
-    }
-  }
-
-  fn find_op2_attr<'a>(
-    attrs: impl IntoIterator<Item = &'a syn::Attribute>,
-  ) -> Option<(usize, syn::Attribute)> {
-    attrs
-      .into_iter()
-      .enumerate()
-      .find(|(_, attr)| attr.path().segments.first().unwrap().ident == "op2")
-      .map(|(idx, attr)| (idx, attr.to_owned()))
-  }
-
-  fn expand_op2(op2_attr: syn::Attribute, item: impl ToTokens) -> TokenStream {
-    op2(to_attr_input(op2_attr), item.to_token_stream())
-      .expect("Failed to generate op")
-  }
 
   #[testing_macros::fixture("op2/test_cases/sync/*.rs")]
   fn test_proc_macro_sync(input: PathBuf) {
@@ -537,27 +342,62 @@ mod tests {
   }
 
   fn test_proc_macro_output(input: PathBuf) {
-    crate::infra::run_macro_expansion_test(input, |file| {
-      file.items.into_iter().filter_map(|item| {
-        match item {
-          Item::Fn(mut func) => {
-            if let Some((idx, op2_attr)) = find_op2_attr(&func.attrs) {
-              func.attrs.remove(idx);
-              return Some(expand_op2(op2_attr, func));
-            }
-          }
-          Item::Impl(mut imp) => {
-            if let Some((idx, op2_attr)) = find_op2_attr(&imp.attrs) {
-              imp.attrs.remove(idx);
-              return Some(expand_op2(op2_attr, imp));
-            }
-          }
-          _ => {}
-        }
+    let update_expected = std::env::var("UPDATE_EXPECTED").is_ok();
 
-        None
-      })
-    })
+    let source =
+      std::fs::read_to_string(&input).expect("Failed to read test file");
+
+    const PRELUDE: &str = r"// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
+#![deny(warnings)]
+deno_ops_compile_test_runner::prelude!();";
+
+    if !source.starts_with(PRELUDE) {
+      panic!("Source does not start with expected prelude:]n{PRELUDE}");
+    }
+
+    let file =
+      syn::parse_str::<File>(&source).expect("Failed to parse Rust file");
+    let mut expected_out = vec![];
+    for item in file.items {
+      if let Item::Fn(mut func) = item {
+        let mut config = None;
+        func.attrs.retain(|attr| {
+          let tokens = attr.into_token_stream();
+          let attr_string = attr.clone().into_token_stream().to_string();
+          println!("{}", attr_string);
+          if let Some(new_config) =
+            MacroConfig::from_maybe_attribute_tokens(tokens)
+              .expect("Failed to parse attribute")
+          {
+            config = Some(new_config);
+            false
+          } else {
+            true
+          }
+        });
+        let tokens =
+          generate_op2(config.unwrap(), func).expect("Failed to generate op");
+        println!("======== Raw tokens ========:\n{}", tokens.clone());
+        let tree = syn::parse2(tokens).unwrap();
+        let actual = prettyplease::unparse(&tree);
+        println!("======== Generated ========:\n{}", actual);
+        expected_out.push(actual);
+      }
+    }
+
+    let expected_out = expected_out.join("\n");
+
+    if update_expected {
+      std::fs::write(input.with_extension("out"), expected_out)
+        .expect("Failed to write expectation file");
+    } else {
+      let expected = std::fs::read_to_string(input.with_extension("out"))
+        .expect("Failed to read expectation file");
+      assert_eq!(
+        expected, expected_out,
+        "Failed to match expectation. Use UPDATE_EXPECTED=1."
+      );
+    }
   }
 
   fn parse_md(md: &str, mut f: impl FnMut(&str, Vec<&str>)) {
@@ -608,9 +448,7 @@ mod tests {
     let readme = std::fs::read_to_string("op2/README.md").unwrap();
     let (header, remainder) = split_readme(&readme, separator, end_separator);
 
-    let mut actual = format!(
-      "{header}{separator}<table><tr><th>Rust</th><th>Fastcall</th><th>v8</th></tr>\n"
-    );
+    let mut actual = format!("{header}{separator}<table><tr><th>Rust</th><th>Fastcall</th><th>v8</th></tr>\n");
 
     parse_md(md, |line, components| {
       let type_param = components.first().unwrap().to_owned();
@@ -641,13 +479,7 @@ mod tests {
         )
         .expect("Failed to generate op");
       }
-      actual += &format!(
-        "<tr>\n<td>\n\n```text\n{}\n```\n\n</td><td>\n{}\n</td><td>\n{}\n</td><td>\n{}\n</td></tr>\n",
-        type_param,
-        if fast { "✅" } else { "" },
-        v8,
-        notes
-      );
+      actual += &format!("<tr>\n<td>\n\n```text\n{}\n```\n\n</td><td>\n{}\n</td><td>\n{}\n</td><td>\n{}\n</td></tr>\n", type_param, if fast { "✅" } else { "" }, v8, notes);
     });
     actual += "</table>\n";
     actual += end_separator;
@@ -673,9 +505,7 @@ mod tests {
     let end_separator = "\n<!-- END RV -->\n";
     let readme = std::fs::read_to_string("op2/README.md").unwrap();
     let (header, remainder) = split_readme(&readme, separator, end_separator);
-    let mut actual = format!(
-      "{header}{separator}<table><tr><th>Rust</th><th>Fastcall</th><th>Async</th><th>v8</th></tr>\n"
-    );
+    let mut actual = format!("{header}{separator}<table><tr><th>Rust</th><th>Fastcall</th><th>Async</th><th>v8</th></tr>\n");
 
     parse_md(md, |line, components| {
       let type_param = components.first().unwrap().to_owned();
@@ -717,6 +547,7 @@ mod tests {
           println!("Parsed signature: {sig:?}");
           generate_op2(
             MacroConfig {
+              r#async: true,
               ..Default::default()
             },
             function,
@@ -724,14 +555,7 @@ mod tests {
           .expect("Failed to generate op");
         }
       }
-      actual += &format!(
-        "<tr>\n<td>\n\n```text\n{}\n```\n\n</td><td>\n{}\n</td><td>\n{}\n</td><td>\n{}\n</td><td>\n{}\n</td></tr>\n",
-        type_param,
-        if fast { "✅" } else { "" },
-        if async_support { "✅" } else { "" },
-        v8,
-        notes
-      );
+      actual += &format!("<tr>\n<td>\n\n```text\n{}\n```\n\n</td><td>\n{}\n</td><td>\n{}\n</td><td>\n{}\n</td><td>\n{}\n</td></tr>\n", type_param, if fast { "✅" } else { "" }, if async_support { "✅" } else { "" }, v8, notes);
     });
 
     actual += "</table>\n";

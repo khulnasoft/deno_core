@@ -1,15 +1,15 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
-use self::runtime::CreateSnapshotOptions;
-use self::runtime::create_snapshot;
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 use crate::modules::ModuleInfo;
 use crate::modules::RequestedModuleType;
 use crate::runtime::NO_OF_BUILTIN_MODULES;
 use crate::*;
-use deno_error::JsErrorBox;
+use anyhow::Error;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
+
+use self::runtime::create_snapshot;
+use self::runtime::CreateSnapshotOptions;
 
 #[test]
 fn will_snapshot() {
@@ -223,23 +223,17 @@ fn es_snapshot() {
       main,
       name: specifier.into(),
       requests: vec![crate::modules::ModuleRequest {
-        reference: crate::modules::ModuleReference {
-          specifier: ModuleSpecifier::parse(&format!("file:///{prev}.js"))
-            .unwrap(),
-          requested_module_type: RequestedModuleType::None,
-        },
-        specifier_key: Some(format!("file:///{prev}.js")),
-        referrer_source_offset: Some(25 + prev.to_string().len() as i32),
-        phase: crate::modules::ModuleImportPhase::Evaluation,
+        specifier: ModuleSpecifier::parse(&format!("file:///{prev}.js"))
+          .unwrap(),
+        requested_module_type: RequestedModuleType::None,
       }],
       module_type: ModuleType::JavaScript,
     }
   }
 
-  #[allow(clippy::unnecessary_wraps)]
   #[op2]
   #[string]
-  fn op_test() -> Result<String, JsErrorBox> {
+  fn op_test() -> Result<String, Error> {
     Ok(String::from("test"))
   }
   let mut runtime = JsRuntimeForSnapshot::new(RuntimeOptions {
@@ -320,7 +314,7 @@ fn es_snapshot() {
   #[allow(deprecated)]
   let val = futures::executor::block_on(runtime3.resolve_value(val)).unwrap();
   {
-    deno_core::scope!(scope, runtime3);
+    let scope = &mut runtime3.handle_scope();
     let value = v8::Local::new(scope, val);
     let str_ = value.to_string(scope).unwrap().to_rust_string_lossy(scope);
     assert_eq!(str_, "hello world test");
@@ -338,7 +332,7 @@ pub(crate) fn es_snapshot_without_runtime_module_loader() {
     );
 
     let runtime = JsRuntimeForSnapshot::new(RuntimeOptions {
-      extensions: vec![module_snapshot::init()],
+      extensions: vec![module_snapshot::init_ops_and_esm()],
       ..Default::default()
     });
 
@@ -356,7 +350,7 @@ pub(crate) fn es_snapshot_without_runtime_module_loader() {
 
   // Make sure the module was evaluated.
   {
-    deno_core::scope!(scope, runtime);
+    let scope = &mut realm.handle_scope(runtime.v8_isolate());
     let global_test: v8::Local<v8::String> =
       JsRuntime::eval(scope, "globalThis.TEST").unwrap();
     assert_eq!(
@@ -433,7 +427,7 @@ pub fn snapshot_with_additional_extensions() {
 
   let snapshot = {
     let runtime = JsRuntimeForSnapshot::new(RuntimeOptions {
-      extensions: vec![before_snapshot::init()],
+      extensions: vec![before_snapshot::init_ops_and_esm()],
       ..Default::default()
     });
 
@@ -442,13 +436,16 @@ pub fn snapshot_with_additional_extensions() {
 
   let mut runtime = JsRuntime::new(RuntimeOptions {
     startup_snapshot: Some(snapshot),
-    extensions: vec![before_snapshot::init(), after_snapshot::init()],
+    extensions: vec![
+      before_snapshot::init_ops(),
+      after_snapshot::init_ops_and_esm(),
+    ],
     ..Default::default()
   });
 
   // Make sure the module was evaluated.
   {
-    deno_core::scope!(scope, runtime);
+    let scope = &mut runtime.main_realm().handle_scope(runtime.v8_isolate());
     let global_test: v8::Local<v8::String> =
       JsRuntime::eval(scope, "globalThis.BEFORE + '/' + globalThis.AFTER")
         .unwrap();

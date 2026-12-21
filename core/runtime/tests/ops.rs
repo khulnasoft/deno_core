@@ -1,16 +1,18 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 
 #![allow(clippy::print_stdout, clippy::print_stderr, clippy::unused_async)]
 
+use crate::error::AnyError;
 use crate::extensions::OpDecl;
 use crate::modules::StaticModuleLoader;
-use crate::runtime::tests::Mode;
 use crate::runtime::tests::setup;
+use crate::runtime::tests::Mode;
 use crate::*;
-use deno_error::JsErrorBox;
+use anyhow::bail;
+use anyhow::Error;
+use futures::Future;
 use pretty_assertions::assert_eq;
 use std::cell::RefCell;
-use std::future::Future;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -20,10 +22,10 @@ use url::Url;
 async fn test_async_opstate_borrow() {
   struct InnerState(u64);
 
-  #[op2]
+  #[op2(async)]
   async fn op_async_borrow(
     op_state: Rc<RefCell<OpState>>,
-  ) -> Result<(), JsErrorBox> {
+  ) -> Result<(), Error> {
     let n = {
       let op_state = op_state.borrow();
       let inner_state = op_state.borrow::<InnerState>();
@@ -43,7 +45,7 @@ async fn test_async_opstate_borrow() {
     state = |state| state.put(InnerState(42))
   );
   let mut runtime = JsRuntime::new(RuntimeOptions {
-    extensions: vec![test_ext::init()],
+    extensions: vec![test_ext::init_ops()],
     ..Default::default()
   });
 
@@ -58,11 +60,10 @@ async fn test_async_opstate_borrow() {
 
 #[tokio::test]
 async fn test_sync_op_serialize_object_with_numbers_as_keys() {
-  #[allow(clippy::unnecessary_wraps)]
   #[op2]
   fn op_sync_serialize_object_with_numbers_as_keys(
     #[serde] value: serde_json::Value,
-  ) -> Result<(), JsErrorBox> {
+  ) -> Result<(), Error> {
     assert_eq!(
       value.to_string(),
       r#"{"lines":{"100":{"unit":"m"},"200":{"unit":"cm"}}}"#
@@ -75,7 +76,7 @@ async fn test_sync_op_serialize_object_with_numbers_as_keys() {
     ops = [op_sync_serialize_object_with_numbers_as_keys]
   );
   let mut runtime = JsRuntime::new(RuntimeOptions {
-    extensions: vec![test_ext::init()],
+    extensions: vec![test_ext::init_ops()],
     ..Default::default()
   });
 
@@ -101,10 +102,10 @@ lines: {
 
 #[tokio::test]
 async fn test_async_op_serialize_object_with_numbers_as_keys() {
-  #[op2]
+  #[op2(async)]
   async fn op_async_serialize_object_with_numbers_as_keys(
     #[serde] value: serde_json::Value,
-  ) -> Result<(), JsErrorBox> {
+  ) -> Result<(), Error> {
     assert_eq!(
       value.to_string(),
       r#"{"lines":{"100":{"unit":"m"},"200":{"unit":"cm"}}}"#
@@ -117,7 +118,7 @@ async fn test_async_op_serialize_object_with_numbers_as_keys() {
     ops = [op_async_serialize_object_with_numbers_as_keys]
   );
   let mut runtime = JsRuntime::new(RuntimeOptions {
-    extensions: vec![test_ext::init()],
+    extensions: vec![test_ext::init_ops()],
     ..Default::default()
   });
 
@@ -144,31 +145,27 @@ async fn test_async_op_serialize_object_with_numbers_as_keys() {
 
 #[test]
 fn test_op_return_serde_v8_error() {
-  #[allow(clippy::unnecessary_wraps)]
   #[op2]
   #[serde]
-  fn op_err() -> Result<std::collections::BTreeMap<u64, u64>, JsErrorBox> {
+  fn op_err() -> Result<std::collections::BTreeMap<u64, u64>, anyhow::Error> {
     Ok([(1, 2), (3, 4)].into_iter().collect()) // Maps can't have non-string keys in serde_v8
   }
 
   deno_core::extension!(test_ext, ops = [op_err]);
   let mut runtime = JsRuntime::new(RuntimeOptions {
-    extensions: vec![test_ext::init()],
+    extensions: vec![test_ext::init_ops()],
     ..Default::default()
   });
-  assert!(
-    runtime
-      .execute_script(
-        "test_op_return_serde_v8_error.js",
-        "Deno.core.ops.op_err()"
-      )
-      .is_err()
-  );
+  assert!(runtime
+    .execute_script(
+      "test_op_return_serde_v8_error.js",
+      "Deno.core.ops.op_err()"
+    )
+    .is_err());
 }
 
 #[test]
 fn test_op_high_arity() {
-  #[allow(clippy::unnecessary_wraps)]
   #[op2(fast)]
   #[number]
   fn op_add_4(
@@ -176,28 +173,27 @@ fn test_op_high_arity() {
     #[number] x2: i64,
     #[number] x3: i64,
     #[number] x4: i64,
-  ) -> Result<i64, JsErrorBox> {
+  ) -> Result<i64, anyhow::Error> {
     Ok(x1 + x2 + x3 + x4)
   }
 
   deno_core::extension!(test_ext, ops = [op_add_4]);
   let mut runtime = JsRuntime::new(RuntimeOptions {
-    extensions: vec![test_ext::init()],
+    extensions: vec![test_ext::init_ops()],
     ..Default::default()
   });
   let r = runtime
     .execute_script("test.js", "Deno.core.ops.op_add_4(1, 2, 3, 4)")
     .unwrap();
-  deno_core::scope!(scope, runtime);
+  let scope = &mut runtime.handle_scope();
   assert_eq!(r.open(scope).integer_value(scope), Some(10));
 }
 
 #[test]
 fn test_op_disabled() {
-  #[allow(clippy::unnecessary_wraps)]
   #[op2(fast)]
   #[number]
-  fn op_foo() -> Result<i64, JsErrorBox> {
+  fn op_foo() -> Result<i64, anyhow::Error> {
     Ok(42)
   }
 
@@ -207,7 +203,7 @@ fn test_op_disabled() {
 
   deno_core::extension!(test_ext, ops_fn = ops);
   let mut runtime = JsRuntime::new(RuntimeOptions {
-    extensions: vec![test_ext::init()],
+    extensions: vec![test_ext::init_ops()],
     ..Default::default()
   });
   // Disabled op should be replaced with a function that throws.
@@ -219,24 +215,22 @@ fn test_op_disabled() {
 
 #[test]
 fn test_op_detached_buffer() {
-  #[allow(clippy::unnecessary_wraps)]
   #[op2]
-  fn op_sum_take(#[buffer(detach)] b: JsBuffer) -> Result<u32, JsErrorBox> {
+  fn op_sum_take(#[buffer(detach)] b: JsBuffer) -> Result<u32, anyhow::Error> {
     Ok(b.as_ref().iter().clone().map(|x| *x as u32).sum())
   }
 
-  #[allow(clippy::unnecessary_wraps)]
   #[op2]
   #[buffer]
   fn op_boomerang(
     #[buffer(detach)] b: JsBuffer,
-  ) -> Result<JsBuffer, JsErrorBox> {
+  ) -> Result<JsBuffer, anyhow::Error> {
     Ok(b)
   }
 
   deno_core::extension!(test_ext, ops = [op_sum_take, op_boomerang]);
   let mut runtime = JsRuntime::new(RuntimeOptions {
-    extensions: vec![test_ext::init()],
+    extensions: vec![test_ext::init_ops()],
     ..Default::default()
   });
 
@@ -302,46 +296,43 @@ fn duplicate_op_names() {
   mod a {
     use super::*;
 
-    #[allow(clippy::unnecessary_wraps)]
     #[op2]
     #[string]
-    pub fn op_test() -> Result<String, JsErrorBox> {
+    pub fn op_test() -> Result<String, Error> {
       Ok(String::from("Test"))
     }
   }
 
   #[op2]
   #[string]
-  #[allow(clippy::unnecessary_wraps)]
-  pub fn op_test() -> Result<String, JsErrorBox> {
+  pub fn op_test() -> Result<String, Error> {
     Ok(String::from("Test"))
   }
 
   deno_core::extension!(test_ext, ops = [a::op_test, op_test]);
   JsRuntime::new(RuntimeOptions {
-    extensions: vec![test_ext::init()],
+    extensions: vec![test_ext::init_ops()],
     ..Default::default()
   });
 }
 
 #[test]
 fn ops_in_js_have_proper_names() {
-  #[allow(clippy::unnecessary_wraps)]
   #[op2]
   #[string]
-  fn op_test_sync() -> Result<String, JsErrorBox> {
+  fn op_test_sync() -> Result<String, Error> {
     Ok(String::from("Test"))
   }
 
-  #[op2]
+  #[op2(async)]
   #[string]
-  async fn op_test_async() -> Result<String, JsErrorBox> {
+  async fn op_test_async() -> Result<String, Error> {
     Ok(String::from("Test"))
   }
 
   deno_core::extension!(test_ext, ops = [op_test_sync, op_test_async]);
   let mut runtime = JsRuntime::new(RuntimeOptions {
-    extensions: vec![test_ext::init()],
+    extensions: vec![test_ext::init_ops()],
     ..Default::default()
   });
 
@@ -482,7 +473,7 @@ fn test_call_site() {
 // https://github.com/denoland/deno/issues/19455
 #[tokio::test]
 pub async fn test_top_level_await() {
-  #[op2]
+  #[op2(async)]
   async fn op_sleep_forever() {
     tokio::time::sleep(Duration::MAX).await
   }
@@ -509,7 +500,7 @@ await op_void_async_deferred();
 
   let mut runtime = JsRuntime::new(RuntimeOptions {
     module_loader: Some(Rc::new(loader)),
-    extensions: vec![testing::init()],
+    extensions: vec![testing::init_ops()],
     ..Default::default()
   });
 
@@ -537,36 +528,36 @@ await op_void_async_deferred();
   .expect("Failed to get module result");
 }
 
-#[op2]
+#[op2(async)]
 pub async fn op_async() {
   println!("op_async!");
 }
 
-#[op2]
+#[op2(async)]
 #[allow(unreachable_code)]
-pub fn op_async_impl_future_error()
--> Result<impl Future<Output = ()>, JsErrorBox> {
-  return Err(JsErrorBox::generic("dead"));
+pub fn op_async_impl_future_error() -> Result<impl Future<Output = ()>, AnyError>
+{
+  bail!("dead");
   Ok(async {})
 }
 
-#[op2]
+#[op2(async)]
 pub async fn op_async_yield() {
   tokio::task::yield_now().await;
   println!("op_async_yield!");
 }
 
-#[op2]
-pub async fn op_async_yield_error() -> Result<(), JsErrorBox> {
+#[op2(async)]
+pub async fn op_async_yield_error() -> Result<(), AnyError> {
   tokio::task::yield_now().await;
   println!("op_async_yield_error!");
-  Err(JsErrorBox::generic("dead"))
+  bail!("dead");
 }
 
-#[op2]
-pub async fn op_async_error() -> Result<(), JsErrorBox> {
+#[op2(async)]
+pub async fn op_async_error() -> Result<(), AnyError> {
   println!("op_async_error!");
-  Err(JsErrorBox::generic("dead"))
+  bail!("dead");
 }
 
 #[op2(async(deferred), fast)]
@@ -585,8 +576,8 @@ pub fn op_sync() {
 }
 
 #[op2(fast)]
-pub fn op_sync_error() -> Result<(), JsErrorBox> {
-  Err(JsErrorBox::generic("Always fails"))
+pub fn op_sync_error() -> Result<(), AnyError> {
+  bail!("Always fails");
 }
 
 #[op2(fast)]
@@ -594,7 +585,7 @@ pub fn op_sync_arg_error(_: u32) {
   panic!("Should never be called")
 }
 
-#[op2]
+#[op2(async)]
 pub async fn op_async_arg_error(_: u32) {
   panic!("Should never be called")
 }
@@ -622,7 +613,7 @@ pub async fn test_op_metrics() {
 
   let out_clone = out.clone();
   let mut runtime = JsRuntime::new(RuntimeOptions {
-    extensions: vec![test_ext::init()],
+    extensions: vec![test_ext::init_ops()],
     op_metrics_factory_fn: Some(Box::new(move |_, _, op| {
       let name = op.name;
       if !name.starts_with("op_async") && !name.starts_with("op_sync") {
@@ -703,7 +694,7 @@ pub async fn test_op_metrics_summary_tracker() {
     op.name.starts_with("op_async") || op.name.starts_with("op_sync")
   };
   let mut runtime = JsRuntime::new(RuntimeOptions {
-    extensions: vec![test_ext::init()],
+    extensions: vec![test_ext::init_ops()],
     op_metrics_factory_fn: Some(
       tracker.clone().op_metrics_factory_fn(op_enabled),
     ),

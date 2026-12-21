@@ -1,4 +1,4 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 "use strict";
 
 ((window) => {
@@ -17,10 +17,9 @@
     Promise,
     PromiseReject,
     PromiseResolve,
-    PromisePrototypeCatch,
+    PromisePrototypeThen,
     RangeError,
     ReferenceError,
-    SafeArrayIterator,
     SafeMap,
     StringPrototypeSplit,
     SymbolFor,
@@ -40,6 +39,7 @@
 
   let isLeakTracingEnabled = false;
   let submitLeakTrace;
+  let eventLoopTick;
 
   function __setLeakTracingEnabled(enabled) {
     isLeakTracingEnabled = enabled;
@@ -49,7 +49,8 @@
     return isLeakTracingEnabled;
   }
 
-  function __initializeCoreMethods(submitLeakTrace_) {
+  function __initializeCoreMethods(eventLoopTick_, submitLeakTrace_) {
+    eventLoopTick = eventLoopTick_;
     submitLeakTrace = submitLeakTrace_;
   }
 
@@ -84,7 +85,7 @@
   registerErrorClass("TypeError", TypeError);
   registerErrorClass("URIError", URIError);
 
-  function buildCustomError(className, message, additionalProperties) {
+  function buildCustomError(className, message, code) {
     let error;
     try {
       error = errorMap[className]?.(message);
@@ -96,21 +97,8 @@
     // Strip buildCustomError() calls from stack trace
     if (typeof error == "object") {
       ErrorCaptureStackTrace(error, buildCustomError);
-      if (additionalProperties) {
-        const keys = [];
-        for (const property of new SafeArrayIterator(additionalProperties)) {
-          const key = property[0];
-          if (!(key in error)) {
-            keys.push(key);
-            error[key] = property[1];
-          }
-        }
-        Object.defineProperty(error, SymbolFor("errorAdditionalPropertyKeys"), {
-          value: keys,
-          writable: false,
-          enumerable: false,
-          configurable: false,
-        });
+      if (code) {
+        error.code = code;
       }
     }
     return error;
@@ -136,22 +124,18 @@
       MapPrototypeSet(promiseMap, oldPromiseId, oldPromise);
     }
 
-    const promise = new Promise((resolve, reject) => {
-      promiseRing[idx] = [resolve, reject];
+    const promise = new Promise((resolve) => {
+      promiseRing[idx] = resolve;
     });
-    const wrappedPromise = PromisePrototypeCatch(
+    const wrappedPromise = PromisePrototypeThen(
       promise,
-      function __opRejectHandler(res) {
-        // recreate the stacktrace and strip internal event loop frames
-        ErrorCaptureStackTrace(res, __opRejectHandler);
-        throw res;
-      },
+      unwrapOpError(),
     );
     wrappedPromise[promiseIdSymbol] = promiseId;
     return wrappedPromise;
   }
 
-  function __resolvePromise(promiseId, res, isOk) {
+  function __resolvePromise(promiseId, res) {
     // Check if out of ring bounds, fallback to map
     const outOfBounds = promiseId < nextPromiseId - RING_SIZE;
     if (outOfBounds) {
@@ -160,11 +144,7 @@
         throw "Missing promise in map @ " + promiseId;
       }
       MapPrototypeDelete(promiseMap, promiseId);
-      if (isOk) {
-        promise[0](res);
-      } else {
-        promise[1](res);
-      }
+      promise(res);
     } else {
       // Otherwise take from ring
       const idx = promiseId % RING_SIZE;
@@ -173,11 +153,7 @@
         throw "Missing promise in ring @ " + promiseId;
       }
       promiseRing[idx] = NO_PROMISE;
-      if (isOk) {
-        promise[0](res);
-      } else {
-        promise[1](res);
-      }
+      promise(res);
     }
   }
 
@@ -192,9 +168,30 @@
     return promiseRing[idx] != NO_PROMISE;
   }
 
-  function setUpAsyncStub(opName, originalOp, maybeProto) {
-    let fn;
+  function unwrapOpError() {
+    return (res) => {
+      // .$err_class_name is a special key that should only exist on errors
+      const className = res?.$err_class_name;
+      if (!className) {
+        return res;
+      }
 
+      const errorBuilder = errorMap[className];
+      const err = errorBuilder ? errorBuilder(res.message) : new Error(
+        `Unregistered error class: "${className}"\n  ${res.message}\n  Classes of errors returned from ops should be registered via Deno.core.registerErrorClass().`,
+      );
+      // Set .code if error was a known OS error, see error_codes.rs
+      if (res.code) {
+        err.code = res.code;
+      }
+      // Strip eventLoopTick() calls from stack trace
+      ErrorCaptureStackTrace(err, eventLoopTick);
+      throw err;
+    };
+  }
+
+  function setUpAsyncStub(opName, originalOp) {
+    let fn;
     // The body of this switch statement can be generated using the script above.
     switch (originalOp.length - 1) {
       /* BEGIN TEMPLATE setUpAsyncStub */
@@ -203,8 +200,7 @@
         fn = function async_op_0() {
           const id = nextPromiseId;
           try {
-            // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id);
+            const maybeResult = originalOp(id);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -223,8 +219,7 @@
         fn = function async_op_1(a) {
           const id = nextPromiseId;
           try {
-            // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id, a);
+            const maybeResult = originalOp(id, a);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -243,8 +238,7 @@
         fn = function async_op_2(a, b) {
           const id = nextPromiseId;
           try {
-            // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id, a, b);
+            const maybeResult = originalOp(id, a, b);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -263,8 +257,7 @@
         fn = function async_op_3(a, b, c) {
           const id = nextPromiseId;
           try {
-            // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id, a, b, c);
+            const maybeResult = originalOp(id, a, b, c);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -283,8 +276,7 @@
         fn = function async_op_4(a, b, c, d) {
           const id = nextPromiseId;
           try {
-            // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id, a, b, c, d);
+            const maybeResult = originalOp(id, a, b, c, d);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -303,8 +295,7 @@
         fn = function async_op_5(a, b, c, d, e) {
           const id = nextPromiseId;
           try {
-            // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id, a, b, c, d, e);
+            const maybeResult = originalOp(id, a, b, c, d, e);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -323,8 +314,7 @@
         fn = function async_op_6(a, b, c, d, e, f) {
           const id = nextPromiseId;
           try {
-            // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id, a, b, c, d, e, f);
+            const maybeResult = originalOp(id, a, b, c, d, e, f);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -343,8 +333,7 @@
         fn = function async_op_7(a, b, c, d, e, f, g) {
           const id = nextPromiseId;
           try {
-            // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id, a, b, c, d, e, f, g);
+            const maybeResult = originalOp(id, a, b, c, d, e, f, g);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -363,8 +352,7 @@
         fn = function async_op_8(a, b, c, d, e, f, g, h) {
           const id = nextPromiseId;
           try {
-            // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id, a, b, c, d, e, f, g, h);
+            const maybeResult = originalOp(id, a, b, c, d, e, f, g, h);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -383,8 +371,7 @@
         fn = function async_op_9(a, b, c, d, e, f, g, h, i) {
           const id = nextPromiseId;
           try {
-            // deno-fmt-ignore
-            const maybeResult = originalOp.call(this, id, a, b, c, d, e, f, g, h, i);
+            const maybeResult = originalOp(id, a, b, c, d, e, f, g, h, i);
             if (maybeResult !== undefined) {
               return PromiseResolve(maybeResult);
             }
@@ -413,16 +400,6 @@
       configurable: false,
       writable: false,
     });
-
-    if (maybeProto) {
-      ObjectDefineProperty(fn, "prototype", {
-        value: maybeProto.prototype,
-        configurable: false,
-        writable: false,
-      });
-      maybeProto.prototype[opName] = fn;
-    }
-
     return fn;
   }
 

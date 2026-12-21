@@ -1,9 +1,8 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 use std::sync::Once;
 
-pub fn js_exec<'s, 'i>(
-  scope: &mut v8::PinScope<'s, 'i>,
+pub fn js_exec<'s>(
+  scope: &mut v8::HandleScope<'s>,
   src: &str,
 ) -> v8::Local<'s, v8::Value> {
   let code = v8::String::new(scope, src).unwrap();

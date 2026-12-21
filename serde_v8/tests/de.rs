@@ -1,5 +1,4 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 use serde::Deserialize;
 use serde::Deserializer;
 
@@ -34,14 +33,14 @@ enum EnumPayloads {
   Tuple(bool, i64, ()),
 }
 
-fn dedo<F>(code: &str, f: F)
-where
-  F: for<'a, 'b> FnOnce(&mut v8::PinScope<'a, 'b>, v8::Local<'a, v8::Value>),
-{
+fn dedo(
+  code: &str,
+  f: impl FnOnce(&mut v8::HandleScope, v8::Local<v8::Value>),
+) {
   v8_do(|| {
     let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
-    v8::scope!(handle_scope, isolate);
-    let context = v8::Context::new(handle_scope, Default::default());
+    let handle_scope = &mut v8::HandleScope::new(isolate);
+    let context = v8::Context::new(handle_scope);
     let scope = &mut v8::ContextScope::new(handle_scope, context);
     let v = js_exec(scope, code);
 
@@ -50,7 +49,7 @@ where
 }
 
 macro_rules! decheck {
-  ($fn_name:ident, $t:ty, $src:expr_2021, $x:ident, $check:expr_2021) => {
+  ($fn_name:ident, $t:ty, $src:expr, $x:ident, $check:expr) => {
     #[test]
     fn $fn_name() {
       #[allow(clippy::bool_assert_comparison)]
@@ -65,13 +64,13 @@ macro_rules! decheck {
 }
 
 macro_rules! detest {
-  ($fn_name:ident, $t:ty, $src:expr_2021, $rust:expr_2021) => {
+  ($fn_name:ident, $t:ty, $src:expr, $rust:expr) => {
     decheck!($fn_name, $t, $src, t, assert_eq!(t, $rust));
   };
 }
 
 macro_rules! defail {
-  ($fn_name:ident, $t:ty, $src:expr_2021, $failcase:expr_2021) => {
+  ($fn_name:ident, $t:ty, $src:expr, $failcase:expr) => {
     #[test]
     fn $fn_name() {
       #[allow(clippy::bool_assert_comparison, clippy::redundant_closure_call)]

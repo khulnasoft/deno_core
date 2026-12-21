@@ -1,67 +1,82 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 //! This example shows how to use swc to transpile TypeScript and JSX/TSX
 //! modules.
 //!
 //! It will only transpile, not typecheck (like Deno's `--no-check` flag).
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use anyhow::anyhow;
+use anyhow::bail;
 use anyhow::Context;
+use anyhow::Error;
 use deno_ast::MediaType;
 use deno_ast::ParseParams;
 use deno_ast::SourceMapOption;
+use deno_ast::SourceTextInfo;
+use deno_core::error::AnyError;
+use deno_core::resolve_import;
+use deno_core::resolve_path;
 use deno_core::JsRuntime;
-use deno_core::ModuleLoadOptions;
-use deno_core::ModuleLoadReferrer;
 use deno_core::ModuleLoadResponse;
 use deno_core::ModuleLoader;
 use deno_core::ModuleSource;
 use deno_core::ModuleSourceCode;
 use deno_core::ModuleSpecifier;
 use deno_core::ModuleType;
+use deno_core::RequestedModuleType;
 use deno_core::ResolutionKind;
 use deno_core::RuntimeOptions;
-use deno_core::error::ModuleLoaderError;
-use deno_core::resolve_import;
-use deno_core::resolve_path;
-use deno_error::JsErrorBox;
+use deno_core::SourceMapGetter;
 
-// TODO(bartlomieju): this is duplicated in `testing/checkin`
-type SourceMapStore = Rc<RefCell<HashMap<String, Vec<u8>>>>;
+#[derive(Clone)]
+struct SourceMapStore(Rc<RefCell<HashMap<String, Vec<u8>>>>);
 
-// TODO(bartlomieju): this is duplicated in `testing/checkin`
+impl SourceMapGetter for SourceMapStore {
+  fn get_source_map(&self, specifier: &str) -> Option<Vec<u8>> {
+    self.0.borrow().get(specifier).cloned()
+  }
+
+  fn get_source_line(
+    &self,
+    _file_name: &str,
+    _line_number: usize,
+  ) -> Option<String> {
+    None
+  }
+}
+
 struct TypescriptModuleLoader {
   source_maps: SourceMapStore,
 }
 
-// TODO(bartlomieju): this is duplicated in `testing/checkin`
 impl ModuleLoader for TypescriptModuleLoader {
   fn resolve(
     &self,
     specifier: &str,
     referrer: &str,
     _kind: ResolutionKind,
-  ) -> Result<ModuleSpecifier, ModuleLoaderError> {
-    resolve_import(specifier, referrer).map_err(JsErrorBox::from_err)
+  ) -> Result<ModuleSpecifier, Error> {
+    Ok(resolve_import(specifier, referrer)?)
   }
 
   fn load(
     &self,
     module_specifier: &ModuleSpecifier,
-    _maybe_referrer: Option<&ModuleLoadReferrer>,
-    _options: ModuleLoadOptions,
+    _maybe_referrer: Option<&ModuleSpecifier>,
+    _is_dyn_import: bool,
+    _requested_module_type: RequestedModuleType,
   ) -> ModuleLoadResponse {
     let source_maps = self.source_maps.clone();
     fn load(
       source_maps: SourceMapStore,
       module_specifier: &ModuleSpecifier,
-    ) -> Result<ModuleSource, ModuleLoaderError> {
+    ) -> Result<ModuleSource, AnyError> {
       let path = module_specifier
         .to_file_path()
-        .map_err(|_| JsErrorBox::generic("Only file:// URLs are supported."))?;
+        .map_err(|_| anyhow!("Only file:// URLs are supported."))?;
 
       let media_type = MediaType::from_path(&path);
       let (module_type, should_transpile) = match MediaType::from_path(&path) {
@@ -77,47 +92,29 @@ impl ModuleLoader for TypescriptModuleLoader {
         | MediaType::Dcts
         | MediaType::Tsx => (ModuleType::JavaScript, true),
         MediaType::Json => (ModuleType::Json, false),
-        _ => {
-          return Err(JsErrorBox::generic(format!(
-            "Unknown extension {:?}",
-            path.extension()
-          )));
-        }
+        _ => bail!("Unknown extension {:?}", path.extension()),
       };
 
-      let code =
-        std::fs::read_to_string(&path).map_err(JsErrorBox::from_err)?;
+      let code = std::fs::read_to_string(&path)?;
       let code = if should_transpile {
         let parsed = deno_ast::parse_module(ParseParams {
           specifier: module_specifier.clone(),
-          text: code.into(),
+          text_info: SourceTextInfo::from_string(code),
           media_type,
           capture_tokens: false,
           scope_analysis: false,
           maybe_syntax: None,
-        })
-        .map_err(JsErrorBox::from_err)?;
-        let res = parsed
-          .transpile(
-            &deno_ast::TranspileOptions {
-              imports_not_used_as_values:
-                deno_ast::ImportsNotUsedAsValues::Remove,
-              decorators: deno_ast::DecoratorsTranspileOption::Ecma,
-              ..Default::default()
-            },
-            &deno_ast::TranspileModuleOptions { module_kind: None },
-            &deno_ast::EmitOptions {
-              source_map: SourceMapOption::Separate,
-              inline_sources: true,
-              ..Default::default()
-            },
-          )
-          .map_err(JsErrorBox::from_err)?;
-        let res = res.into_source();
-        let source_map = res.source_map.unwrap().into_bytes();
+        })?;
+        let res = parsed.transpile(&deno_ast::EmitOptions {
+          source_map: SourceMapOption::Separate,
+          inline_sources: true,
+          ..Default::default()
+        })?;
+        let source_map = res.source_map.unwrap();
         source_maps
+          .0
           .borrow_mut()
-          .insert(module_specifier.to_string(), source_map);
+          .insert(module_specifier.to_string(), source_map.into_bytes());
         res.text
       } else {
         code
@@ -132,17 +129,9 @@ impl ModuleLoader for TypescriptModuleLoader {
 
     ModuleLoadResponse::Sync(load(source_maps, module_specifier))
   }
-
-  fn get_source_map(&self, specifier: &str) -> Option<Cow<'_, [u8]>> {
-    self
-      .source_maps
-      .borrow()
-      .get(specifier)
-      .map(|v| v.clone().into())
-  }
 }
 
-fn main() -> Result<(), anyhow::Error> {
+fn main() -> Result<(), Error> {
   let args: Vec<String> = std::env::args().collect();
   if args.len() < 2 {
     println!("Usage: target/examples/debug/ts_module_loader <path_to_module>");
@@ -151,12 +140,13 @@ fn main() -> Result<(), anyhow::Error> {
   let main_url = &args[1];
   println!("Run {main_url}");
 
-  let source_map_store = Rc::new(RefCell::new(HashMap::new()));
+  let source_map_store = SourceMapStore(Rc::new(RefCell::new(HashMap::new())));
 
   let mut js_runtime = JsRuntime::new(RuntimeOptions {
     module_loader: Some(Rc::new(TypescriptModuleLoader {
-      source_maps: source_map_store,
+      source_maps: source_map_store.clone(),
     })),
+    source_map_getter: Some(Rc::new(source_map_store)),
     ..Default::default()
   });
 
@@ -177,5 +167,4 @@ fn main() -> Result<(), anyhow::Error> {
     .build()
     .unwrap()
     .block_on(future)
-    .map_err(|e| e.into())
 }

@@ -1,9 +1,8 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 use crate::OpId;
 use crate::PromiseId;
+use anyhow::Error;
 use bit_set::BitSet;
-use deno_error::JsErrorClass;
 use std::future::Future;
 use std::task::Context;
 use std::task::Poll;
@@ -85,7 +84,7 @@ pub(crate) trait OpDriver<C: OpMappingContext = V8OpMappingContext>:
   /// might return an error (`Result`).
   fn submit_op_fallible<
     R: 'static,
-    E: JsErrorClass + 'static,
+    E: Into<Error> + 'static,
     const LAZY: bool,
     const DEFERRED: bool,
   >(
@@ -99,7 +98,7 @@ pub(crate) trait OpDriver<C: OpMappingContext = V8OpMappingContext>:
   /// Submits an operation that is expected to complete successfully without errors.
   #[inline(always)]
   #[allow(clippy::too_many_arguments)]
-  fn submit_op_fallible_scheduling<R: 'static, E: JsErrorClass + 'static>(
+  fn submit_op_fallible_scheduling<R: 'static, E: Into<Error> + 'static>(
     &self,
     scheduling: OpScheduling,
     op_id: OpId,
@@ -145,28 +144,26 @@ pub(crate) trait OpDriver<C: OpMappingContext = V8OpMappingContext>:
 
 #[cfg(test)]
 mod tests {
+  use crate::GetErrorClassFn;
+
   use super::op_results::*;
   use super::*;
   use bit_set::BitSet;
-  use deno_error::JsErrorBox;
   use rstest::rstest;
   use std::future::poll_fn;
-  use std::marker::PhantomData;
 
   struct TestMappingContext {}
-  impl<'s, 'i> OpMappingContextLifetime<'s, 'i> for TestMappingContext {
-    type Context
-      = PhantomData<&'s mut &'i mut ()>
-    where
-      'i: 's;
+  impl<'s> OpMappingContextLifetime<'s> for TestMappingContext {
+    type Context = ();
     type Result = String;
     type MappingError = anyhow::Error;
 
     fn map_error(
       _context: &mut Self::Context,
-      err: JsErrorBox,
-    ) -> Self::Result {
-      format!("{err:?}")
+      err: Error,
+      _get_error_class_fn: GetErrorClassFn,
+    ) -> UnmappedResult<'s, Self> {
+      Ok(format!("{err:?}"))
     }
 
     fn map_mapping_error(
@@ -182,11 +179,11 @@ mod tests {
       f as _
     }
 
-    fn unerase_mapping_fn<'s, 'i, R: 'static>(
+    fn unerase_mapping_fn<'s, R: 'static>(
       f: *const fn(),
-      _context: &mut <Self as OpMappingContextLifetime<'s, 'i>>::Context,
+      _context: &mut <Self as OpMappingContextLifetime<'s>>::Context,
       r: R,
-    ) -> UnmappedResult<'s, 'i, Self> {
+    ) -> UnmappedResult<'s, Self> {
       let f: Self::MappingFn<R> = unsafe { std::mem::transmute(f) };
       f(r)
     }
@@ -236,12 +233,11 @@ mod tests {
     let (promise_id, op_id, result) = poll_fn(|cx| driver.poll_ready(cx)).await;
     assert!(bitset.insert(promise_id as usize));
     assert_eq!(1234, op_id);
-    assert_eq!(expected, &(result.unwrap(&mut PhantomData).unwrap()));
+    assert_eq!(expected, &(result.unwrap(&mut (), &|_| "Error").unwrap()));
   }
 
   #[rstest]
-  #[case::futures_unordered(FuturesUnorderedDriver::<TestMappingContext>::default()
-  )]
+  #[case::futures_unordered(FuturesUnorderedDriver::<TestMappingContext>::default())]
   fn test_driver<D: OpDriver<TestMappingContext>>(
     #[case] driver: D,
     #[values(2, 16)] count: usize,
@@ -271,8 +267,7 @@ mod tests {
   }
 
   #[rstest]
-  #[case::futures_unordered(FuturesUnorderedDriver::<TestMappingContext>::default()
-  )]
+  #[case::futures_unordered(FuturesUnorderedDriver::<TestMappingContext>::default())]
   fn test_driver_yield<D: OpDriver<TestMappingContext>>(
     #[case] driver: D,
     #[values(2, 16)] count: usize,
@@ -309,8 +304,7 @@ mod tests {
   }
 
   #[rstest]
-  #[case::futures_unordered(FuturesUnorderedDriver::<TestMappingContext>::default()
-  )]
+  #[case::futures_unordered(FuturesUnorderedDriver::<TestMappingContext>::default())]
   fn test_driver_large<D: OpDriver<TestMappingContext>>(
     #[case] driver: D,
     #[values(2, 16)] count: usize,
@@ -349,8 +343,7 @@ mod tests {
 
   #[cfg(not(miri))] // needs I/O
   #[rstest]
-  #[case::futures_unordered(FuturesUnorderedDriver::<TestMappingContext>::default()
-  )]
+  #[case::futures_unordered(FuturesUnorderedDriver::<TestMappingContext>::default())]
   fn test_driver_io<D: OpDriver<TestMappingContext>>(
     #[case] driver: D,
     #[values(2, 16)] count: usize,

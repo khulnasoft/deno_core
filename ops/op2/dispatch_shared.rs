@@ -1,11 +1,10 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
-use super::V8MappingError;
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 use super::signature::Arg;
 use super::signature::BufferType;
 use super::signature::NumericArg;
 use super::signature::RefType;
 use super::signature::V8Arg;
+use super::V8MappingError;
 use proc_macro2::Ident;
 use proc_macro2::TokenStream;
 use quote::format_ident;
@@ -25,6 +24,22 @@ pub fn v8_intermediate_to_arg(i: &Ident, arg: &Arg) -> TokenStream {
     }
     Arg::OptionV8Local(_) => quote!(#i),
     _ => unreachable!("Not a v8 local/ref arg: {arg:?}"),
+  };
+  quote!(let #i = #arg;)
+}
+
+/// Given an [`Arg`] containing a V8 value, converts this value to its final argument form.
+pub fn v8_intermediate_to_global_arg(
+  isolate: &Ident,
+  i: &Ident,
+  arg: &Arg,
+) -> TokenStream {
+  let arg = match arg {
+    Arg::V8Global(_) => quote!(deno_core::v8::Global::new(&mut #isolate, #i)),
+    Arg::OptionV8Global(_) => {
+      quote!(match #i { None => None, Some(v) => Some(deno_core::v8::Global::new(&mut #isolate, v)) })
+    }
+    _ => unreachable!("Not a v8 global arg: {arg:?}"),
   };
   quote!(let #i = #arg;)
 }
@@ -71,35 +86,33 @@ pub fn v8slice_to_buffer(
     }
     BufferType::Slice(
       RefType::Ref,
-      NumericArg::u8 | NumericArg::u32 | NumericArg::f32 | NumericArg::f64,
+      NumericArg::u8 | NumericArg::u32 | NumericArg::f64,
     ) => {
       quote!(let #arg_ident = #v8slice.as_ref();)
     }
     BufferType::Slice(
       RefType::Mut,
-      NumericArg::u8 | NumericArg::u32 | NumericArg::f32 | NumericArg::f64,
+      NumericArg::u8 | NumericArg::u32 | NumericArg::f64,
     ) => {
       quote!(let #arg_ident = #v8slice.as_mut();)
     }
     BufferType::Ptr(
       RefType::Ref,
-      NumericArg::u8 | NumericArg::u32 | NumericArg::f32 | NumericArg::f64,
+      NumericArg::u8 | NumericArg::u32 | NumericArg::f64,
     ) => {
       quote!(let #arg_ident = if #v8slice.len() == 0 { std::ptr::null() } else { #v8slice.as_ref().as_ptr() };)
     }
     BufferType::Ptr(
       RefType::Mut,
-      NumericArg::u8 | NumericArg::u32 | NumericArg::f32 | NumericArg::f64,
+      NumericArg::u8 | NumericArg::u32 | NumericArg::f64,
     ) => {
       quote!(let #arg_ident = if #v8slice.len() == 0 { std::ptr::null_mut() } else { #v8slice.as_mut().as_mut_ptr() };)
     }
-    BufferType::Vec(
-      NumericArg::u8 | NumericArg::u32 | NumericArg::f32 | NumericArg::f64,
-    ) => {
+    BufferType::Vec(NumericArg::u8 | NumericArg::u32 | NumericArg::f64) => {
       quote!(let #arg_ident = #v8slice.to_vec();)
     }
     BufferType::BoxSlice(
-      NumericArg::u8 | NumericArg::u32 | NumericArg::f32 | NumericArg::f64,
+      NumericArg::u8 | NumericArg::u32 | NumericArg::f64,
     ) => {
       quote!(let #arg_ident = #v8slice.to_boxed_slice();)
     }
@@ -123,23 +136,18 @@ pub fn byte_slice_to_buffer(
   let res = match buffer {
     BufferType::Slice(
       _,
-      NumericArg::u8 | NumericArg::u32 | NumericArg::f32 | NumericArg::f64,
+      NumericArg::u8 | NumericArg::u32 | NumericArg::f64,
     ) => {
       quote!(let #arg_ident = #buf;)
     }
-    BufferType::Ptr(
-      _,
-      NumericArg::u8 | NumericArg::u32 | NumericArg::f32 | NumericArg::f64,
-    ) => {
+    BufferType::Ptr(_, NumericArg::u8 | NumericArg::u32 | NumericArg::f64) => {
       quote!(let #arg_ident = if #buf.len() == 0 { ::std::ptr::null_mut() } else { #buf.as_mut_ptr() as _ };)
     }
-    BufferType::Vec(
-      NumericArg::u8 | NumericArg::u32 | NumericArg::f32 | NumericArg::f64,
-    ) => {
+    BufferType::Vec(NumericArg::u8 | NumericArg::u32 | NumericArg::f64) => {
       quote!(let #arg_ident = #buf.to_vec();)
     }
     BufferType::BoxSlice(
-      NumericArg::u8 | NumericArg::u32 | NumericArg::f32 | NumericArg::f64,
+      NumericArg::u8 | NumericArg::u32 | NumericArg::f64,
     ) => {
       quote!(let #arg_ident = #buf.to_vec().into_boxed_slice();)
     }
@@ -150,4 +158,18 @@ pub fn byte_slice_to_buffer(
   };
 
   Ok(res)
+}
+
+pub fn fast_api_typed_array_to_buffer(
+  arg_ident: &Ident,
+  input: &Ident,
+  buffer: BufferType,
+) -> Result<TokenStream, V8MappingError> {
+  let convert = byte_slice_to_buffer(arg_ident, input, buffer)?;
+  Ok(quote! {
+    // SAFETY: we are certain the implied lifetime is valid here as the slices never escape the
+    // fastcall
+    let #input = unsafe { deno_core::v8::fast_api::FastApiTypedArray::get_storage_from_pointer_if_aligned(#input) }.expect("Invalid buffer");
+    #convert
+  })
 }

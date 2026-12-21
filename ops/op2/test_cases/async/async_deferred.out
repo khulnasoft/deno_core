@@ -10,48 +10,25 @@ pub const fn op_async_deferred() -> ::deno_core::_ops::OpDecl {
             ::deno_core::__op_name_fast!(op_async_deferred),
             true,
             false,
-            false,
             1usize as u8,
-            false,
             Self::v8_fn_ptr as _,
             Self::v8_fn_ptr_metrics as _,
-            ::deno_core::AccessorType::None,
             Some({
-                use deno_core::v8::fast_api::Type as CType;
-                use deno_core::v8;
-                deno_core::v8::fast_api::CFunction::new(
-                    Self::v8_fn_ptr_fast as _,
-                    &deno_core::v8::fast_api::CFunctionInfo::new(
-                        CType::Void.as_info(),
-                        &[
-                            CType::V8Value.as_info(),
-                            v8::fast_api::CTypeInfo::new(
-                                CType::Int32,
-                                v8::fast_api::Flags::empty(),
-                            ),
-                            CType::CallbackOptions.as_info(),
-                        ],
-                        deno_core::v8::fast_api::Int64Representation::BigInt,
-                    ),
+                use deno_core::v8::fast_api::Type;
+                use deno_core::v8::fast_api::CType;
+                deno_core::v8::fast_api::FastFunction::new_with_bigint(
+                    &[Type::V8Value, Type::Int32, Type::CallbackOptions],
+                    CType::Void,
+                    Self::v8_fn_ptr_fast as *const ::std::ffi::c_void,
                 )
             }),
             Some({
-                use deno_core::v8::fast_api::Type as CType;
-                use deno_core::v8;
-                deno_core::v8::fast_api::CFunction::new(
-                    Self::v8_fn_ptr_fast_metrics as _,
-                    &deno_core::v8::fast_api::CFunctionInfo::new(
-                        CType::Void.as_info(),
-                        &[
-                            CType::V8Value.as_info(),
-                            v8::fast_api::CTypeInfo::new(
-                                CType::Int32,
-                                v8::fast_api::Flags::empty(),
-                            ),
-                            CType::CallbackOptions.as_info(),
-                        ],
-                        deno_core::v8::fast_api::Int64Representation::BigInt,
-                    ),
+                use deno_core::v8::fast_api::Type;
+                use deno_core::v8::fast_api::CType;
+                deno_core::v8::fast_api::FastFunction::new_with_bigint(
+                    &[Type::V8Value, Type::Int32, Type::CallbackOptions],
+                    CType::Void,
+                    Self::v8_fn_ptr_fast_metrics as *const ::std::ffi::c_void,
                 )
             }),
             ::deno_core::OpMetadata {
@@ -61,7 +38,7 @@ pub const fn op_async_deferred() -> ::deno_core::_ops::OpDecl {
     }
     impl op_async_deferred {
         pub const fn name() -> &'static str {
-            <Self as deno_core::_ops::Op>::NAME
+            stringify!(op_async_deferred)
         }
         #[allow(clippy::too_many_arguments)]
         extern "C" fn v8_fn_ptr_fast_metrics<'s>(
@@ -77,7 +54,7 @@ pub const fn op_async_deferred() -> ::deno_core::_ops::OpDecl {
             let opctx: &'s _ = unsafe {
                 &*(deno_core::v8::Local::<
                     deno_core::v8::External,
-                >::cast_unchecked(unsafe { fast_api_callback_options.data })
+                >::cast(unsafe { fast_api_callback_options.data.data })
                     .value() as *const deno_core::_ops::OpCtx)
             };
             deno_core::_ops::dispatch_metrics_fast(
@@ -109,7 +86,7 @@ pub const fn op_async_deferred() -> ::deno_core::_ops::OpDecl {
             let opctx: &'s _ = unsafe {
                 &*(deno_core::v8::Local::<
                     deno_core::v8::External,
-                >::cast_unchecked(unsafe { fast_api_callback_options.data })
+                >::cast(unsafe { fast_api_callback_options.data.data })
                     .value() as *const deno_core::_ops::OpCtx)
             };
             let result = { Self::call() };
@@ -122,6 +99,7 @@ pub const fn op_async_deferred() -> ::deno_core::_ops::OpDecl {
                 |scope, result| { Ok(deno_core::_ops::RustToV8::to_v8(result, scope)) },
             );
         }
+        #[inline(always)]
         fn slow_function_impl<'s>(
             info: &'s deno_core::v8::FunctionCallbackInfo,
         ) -> usize {
@@ -134,9 +112,7 @@ pub const fn op_async_deferred() -> ::deno_core::_ops::OpDecl {
                 info,
             );
             let opctx: &'s _ = unsafe {
-                &*(deno_core::v8::Local::<
-                    deno_core::v8::External,
-                >::cast_unchecked(args.data())
+                &*(deno_core::v8::Local::<deno_core::v8::External>::cast(args.data())
                     .value() as *const deno_core::_ops::OpCtx)
             };
             let result = { Self::call() };
@@ -164,9 +140,7 @@ pub const fn op_async_deferred() -> ::deno_core::_ops::OpDecl {
                 info,
             );
             let opctx: &'s _ = unsafe {
-                &*(deno_core::v8::Local::<
-                    deno_core::v8::External,
-                >::cast_unchecked(args.data())
+                &*(deno_core::v8::Local::<deno_core::v8::External>::cast(args.data())
                     .value() as *const deno_core::_ops::OpCtx)
             };
             deno_core::_ops::dispatch_metrics_async(
@@ -188,7 +162,7 @@ pub const fn op_async_deferred() -> ::deno_core::_ops::OpDecl {
         }
     }
     impl op_async_deferred {
-        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
         pub async fn call() -> std::io::Result<i32> {
             Ok(0)
         }

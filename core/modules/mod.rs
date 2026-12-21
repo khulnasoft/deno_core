@@ -1,11 +1,11 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
-use crate::FastStaticString;
-use crate::error::CoreError;
-use crate::error::CoreErrorKind;
-use crate::error::exception_to_err;
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
+use crate::error::exception_to_err_result;
+use crate::error::AnyError;
 use crate::fast_string::FastString;
 use crate::module_specifier::ModuleSpecifier;
+use crate::FastStaticString;
+use anyhow::bail;
+use anyhow::Error;
 use serde::Deserialize;
 use serde::Serialize;
 use std::borrow::Cow;
@@ -22,22 +22,17 @@ mod recursive_load;
 #[cfg(all(test, not(miri)))]
 mod tests;
 
-pub use loaders::ExtCodeCache;
 pub(crate) use loaders::ExtModuleLoader;
+pub use loaders::ExtModuleLoaderCb;
 pub use loaders::FsModuleLoader;
 pub(crate) use loaders::LazyEsmModuleLoader;
-pub use loaders::ModuleLoadOptions;
-pub use loaders::ModuleLoadReferrer;
 pub use loaders::ModuleLoadResponse;
 pub use loaders::ModuleLoader;
-pub use loaders::ModuleLoaderError;
 pub use loaders::NoopModuleLoader;
 pub use loaders::StaticModuleLoader;
-pub(crate) use map::ModuleMap;
-pub(crate) use map::script_origin;
 pub(crate) use map::synthetic_module_evaluation_steps;
+pub(crate) use map::ModuleMap;
 pub(crate) use module_map_data::ModuleMapSnapshotData;
-pub(crate) use recursive_load::SideModuleKind;
 
 pub type ModuleId = usize;
 pub(crate) type ModuleLoadId = i32;
@@ -56,19 +51,6 @@ impl ModuleSourceCode {
     match self {
       Self::String(s) => s.as_bytes(),
       Self::Bytes(b) => b.as_bytes(),
-    }
-  }
-
-  pub fn into_cheap_copy(self) -> (Self, Self) {
-    match self {
-      Self::String(s) => {
-        let (s1, s2) = s.into_cheap_copy();
-        (Self::String(s1), Self::String(s2))
-      }
-      Self::Bytes(b) => {
-        let (b1, b2) = b.into_cheap_copy();
-        (Self::Bytes(b1), Self::Bytes(b2))
-      }
     }
   }
 }
@@ -175,28 +157,6 @@ impl ModuleCodeBytes {
       ModuleCodeBytes::Arc(s) => s.to_vec(),
     }
   }
-
-  /// Creates a cheap copy of this [`ModuleCodeBytes`], potentially transmuting
-  /// it to a faster form. Note that this is not a clone operation as it
-  /// consumes the old [`ModuleCodeBytes`].
-  pub fn into_cheap_copy(self) -> (Self, Self) {
-    match self {
-      ModuleCodeBytes::Boxed(b) => {
-        let b = Arc::<[u8]>::from(b);
-        (Self::Arc(b.clone()), Self::Arc(b))
-      }
-      _ => (self.try_clone().unwrap(), self),
-    }
-  }
-
-  /// If this [`ModuleCodeBytes`] is cheaply cloneable, returns a clone.
-  pub fn try_clone(&self) -> Option<Self> {
-    match &self {
-      Self::Static(b) => Some(Self::Static(b)),
-      Self::Boxed(_) => None,
-      Self::Arc(b) => Some(Self::Arc(b.clone())),
-    }
-  }
 }
 
 impl From<Arc<[u8]>> for ModuleCodeBytes {
@@ -217,30 +177,43 @@ impl From<&'static [u8]> for ModuleCodeBytes {
   }
 }
 
+/// Callback to customize value of `import.meta.resolve("./foo.ts")`.
+pub type ImportMetaResolveCallback = Box<
+  dyn Fn(&dyn ModuleLoader, String, String) -> Result<ModuleSpecifier, Error>,
+>;
+
+pub(crate) fn default_import_meta_resolve_cb(
+  loader: &dyn ModuleLoader,
+  specifier: String,
+  referrer: String,
+) -> Result<ModuleSpecifier, Error> {
+  if specifier.starts_with("npm:") {
+    bail!("\"npm:\" specifiers are currently not supported in import.meta.resolve()");
+  }
+
+  loader.resolve(&specifier, &referrer, ResolutionKind::DynamicImport)
+}
+
 /// Callback to validate import attributes. If the validation fails and exception
 /// should be thrown using `scope.throw_exception()`.
 pub type ValidateImportAttributesCb =
-  Box<dyn Fn(&mut v8::PinScope, &HashMap<String, String>)>;
+  Box<dyn Fn(&mut v8::HandleScope, &HashMap<String, String>)>;
 
 /// Callback to validate import attributes. If the validation fails and exception
 /// should be thrown using `scope.throw_exception()`.
 pub type CustomModuleEvaluationCb = Box<
   dyn Fn(
-    &mut v8::PinScope,
+    &mut v8::HandleScope,
     Cow<'_, str>,
     &FastString,
     ModuleSourceCode,
-  ) -> Result<CustomModuleEvaluationKind, deno_error::JsErrorBox>,
+  ) -> Result<CustomModuleEvaluationKind, AnyError>,
 >;
 
 /// A callback to get the code cache for a script.
 /// (specifier, code) -> ...
-pub type EvalContextGetCodeCacheCb = Box<
-  dyn Fn(
-    &Url,
-    &v8::String,
-  ) -> Result<SourceCodeCacheInfo, deno_error::JsErrorBox>,
->;
+pub type EvalContextGetCodeCacheCb =
+  Box<dyn Fn(&Url, &v8::String) -> Result<SourceCodeCacheInfo, AnyError>>;
 
 /// Callback when the code cache is ready.
 /// (specifier, hash, data) -> ()
@@ -272,9 +245,9 @@ pub(crate) enum ImportAttributesKind {
   DynamicImport,
 }
 
-pub(crate) fn parse_import_attributes<'s, 'i>(
-  scope: &mut v8::PinScope<'s, 'i>,
-  attributes: v8::Local<'s, v8::FixedArray>,
+pub(crate) fn parse_import_attributes(
+  scope: &mut v8::HandleScope,
+  attributes: v8::Local<v8::FixedArray>,
   kind: ImportAttributesKind,
 ) -> HashMap<String, String> {
   let mut assertions: HashMap<String, String> = HashMap::default();
@@ -313,11 +286,10 @@ pub(crate) fn get_requested_module_type_from_attributes(
     return RequestedModuleType::None;
   };
 
-  match ty.as_str() {
-    "json" => RequestedModuleType::Json,
-    "text" => RequestedModuleType::Text,
-    "bytes" => RequestedModuleType::Bytes,
-    other => RequestedModuleType::Other(Cow::Owned(other.to_string())),
+  if ty == "json" {
+    RequestedModuleType::Json
+  } else {
+    RequestedModuleType::Other(Cow::Owned(ty.to_string()))
   }
 }
 
@@ -331,8 +303,6 @@ pub enum ModuleType {
   JavaScript,
   Wasm,
   Json,
-  Text,
-  Bytes,
   Other(Cow<'static, str>),
 }
 
@@ -342,39 +312,33 @@ impl std::fmt::Display for ModuleType {
       Self::JavaScript => write!(f, "JavaScript"),
       Self::Wasm => write!(f, "Wasm"),
       Self::Json => write!(f, "JSON"),
-      Self::Text => write!(f, "Text"),
-      Self::Bytes => write!(f, "Bytes"),
       Self::Other(ty) => write!(f, "{}", ty),
     }
   }
 }
 
 impl ModuleType {
-  pub fn to_v8<'s, 'i>(
+  pub fn to_v8<'s>(
     &self,
-    scope: &mut v8::PinScope<'s, 'i>,
+    scope: &mut v8::HandleScope<'s>,
   ) -> v8::Local<'s, v8::Value> {
     match self {
       ModuleType::JavaScript => v8::Integer::new(scope, 0).into(),
       ModuleType::Wasm => v8::Integer::new(scope, 1).into(),
       ModuleType::Json => v8::Integer::new(scope, 2).into(),
-      ModuleType::Text => v8::Integer::new(scope, 3).into(),
-      ModuleType::Bytes => v8::Integer::new(scope, 4).into(),
       ModuleType::Other(ty) => v8::String::new(scope, ty).unwrap().into(),
     }
   }
 
-  pub fn try_from_v8<'s, 'i>(
-    scope: &mut v8::PinScope<'s, 'i>,
-    value: v8::Local<'s, v8::Value>,
+  pub fn try_from_v8(
+    scope: &mut v8::HandleScope,
+    value: v8::Local<v8::Value>,
   ) -> Option<Self> {
     Some(if let Some(int) = value.to_integer(scope) {
       match int.int32_value(scope).unwrap_or_default() {
         0 => ModuleType::JavaScript,
         1 => ModuleType::Wasm,
         2 => ModuleType::Json,
-        3 => ModuleType::Text,
-        4 => ModuleType::Bytes,
         _ => return None,
       }
     } else if let Ok(str) = v8::Local::<v8::String>::try_from(value) {
@@ -505,36 +469,9 @@ impl ModuleSource {
       }
     }
   }
-
-  pub fn cheap_copy_code(&mut self) -> ModuleSourceCode {
-    let code = std::mem::replace(
-      &mut self.code,
-      ModuleSourceCode::Bytes(ModuleCodeBytes::Static(&[])),
-    );
-    let (code1, code2) = code.into_cheap_copy();
-    self.code = code1;
-    code2
-  }
-
-  pub fn cheap_copy_module_url_specified(&mut self) -> ModuleName {
-    let url = std::mem::replace(&mut self.module_url_specified, unsafe {
-      FastString::from_ascii_static_unchecked("")
-    });
-    let (url1, url2) = url.into_cheap_copy();
-    self.module_url_specified = url1;
-    url2
-  }
-
-  pub fn cheap_copy_module_url_found(&mut self) -> Option<ModuleName> {
-    let url = std::mem::take(&mut self.module_url_found)?;
-    let (url1, url2) = url.into_cheap_copy();
-    self.module_url_found = Some(url1);
-    Some(url2)
-  }
 }
 
-pub type ModuleSourceFuture =
-  dyn Future<Output = Result<ModuleSource, ModuleLoaderError>>;
+pub type ModuleSourceFuture = dyn Future<Output = Result<ModuleSource, Error>>;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ResolutionKind {
@@ -563,29 +500,19 @@ pub enum RequestedModuleType {
   /// ```
   None,
 
+  /// The `type` attribute had value `json`. This is the only known module type
+  /// in `deno_core`.
+  ///
+  /// Embedders should use `Other` variant for custom module
+  /// types like `wasm`, `bytes` or `text`.
+  ///
   /// Example:
   /// ```ignore
   /// import jsonData from "./data.json" with { type: "json" };
   ///
-  /// const jsonData2 = await import("./data2.json", { with { type: "json" } });
+  /// const jsonData2 = await import"./data2.json", { with { type: "json" } });
   /// ```
   Json,
-
-  /// Example:
-  /// ```ignore
-  /// import logText from "./log.txt" with { type: "text" };
-  ///
-  /// const logText = await import("./log.txt", { with { type: "text" } });
-  /// ```
-  Text,
-
-  /// Example:
-  /// ```ignore
-  /// import img from "./img.png" with { type: "bytes" };
-  ///
-  /// const img = await import("./img.png", { with { type: "bytes" } });
-  /// ```
-  Bytes,
 
   /// An arbitrary module type. It is up to the embedder to handle (or deny) it.
   /// If [`CustomModuleEvaluationCb`] was not passed when creating a runtime,
@@ -593,39 +520,35 @@ pub enum RequestedModuleType {
   ///
   /// Example:
   /// ```ignore
-  /// import url from "./style.css" with { type: "url" };
+  /// import text from "./log.txt" with { type: "text" };
   ///
-  /// const imgData = await import(`./images/${name}.png`, { with: { type: "image" }});
+  /// const imgData = await import(`./images/${name}.png`, { with: { type: "bytes" }});
   /// ```
   Other(Cow<'static, str>),
 }
 
 impl RequestedModuleType {
-  pub fn to_v8<'s, 'i>(
+  pub fn to_v8<'s>(
     &self,
-    scope: &mut v8::PinScope<'s, 'i>,
+    scope: &mut v8::HandleScope<'s>,
   ) -> v8::Local<'s, v8::Value> {
     match self {
       RequestedModuleType::None => v8::Integer::new(scope, 0).into(),
       RequestedModuleType::Json => v8::Integer::new(scope, 1).into(),
-      RequestedModuleType::Text => v8::Integer::new(scope, 2).into(),
-      RequestedModuleType::Bytes => v8::Integer::new(scope, 3).into(),
       RequestedModuleType::Other(ty) => {
         v8::String::new(scope, ty).unwrap().into()
       }
     }
   }
 
-  pub fn try_from_v8<'s, 'i>(
-    scope: &mut v8::PinScope<'s, 'i>,
-    value: v8::Local<'s, v8::Value>,
+  pub fn try_from_v8(
+    scope: &mut v8::HandleScope,
+    value: v8::Local<v8::Value>,
   ) -> Option<Self> {
     Some(if let Some(int) = value.to_integer(scope) {
       match int.int32_value(scope).unwrap_or_default() {
         0 => RequestedModuleType::None,
         1 => RequestedModuleType::Json,
-        2 => RequestedModuleType::Text,
-        3 => RequestedModuleType::Bytes,
         _ => return None,
       }
     } else if let Ok(str) = v8::Local::<v8::String>::try_from(value) {
@@ -633,16 +556,6 @@ impl RequestedModuleType {
     } else {
       return None;
     })
-  }
-
-  pub fn as_str(&self) -> Option<&str> {
-    match self {
-      RequestedModuleType::None => None,
-      RequestedModuleType::Json => Some("json"),
-      RequestedModuleType::Text => Some("text"),
-      RequestedModuleType::Bytes => Some("bytes"),
-      RequestedModuleType::Other(ty) => Some(ty),
-    }
   }
 }
 
@@ -659,8 +572,6 @@ impl PartialEq<ModuleType> for RequestedModuleType {
       ModuleType::JavaScript => self == &RequestedModuleType::None,
       ModuleType::Wasm => self == &RequestedModuleType::None,
       ModuleType::Json => self == &RequestedModuleType::Json,
-      ModuleType::Text => self == &RequestedModuleType::Text,
-      ModuleType::Bytes => self == &RequestedModuleType::Bytes,
       ModuleType::Other(ty) => self == &RequestedModuleType::Other(ty.clone()),
     }
   }
@@ -672,8 +583,6 @@ impl From<ModuleType> for RequestedModuleType {
       ModuleType::JavaScript => RequestedModuleType::None,
       ModuleType::Wasm => RequestedModuleType::None,
       ModuleType::Json => RequestedModuleType::Json,
-      ModuleType::Text => RequestedModuleType::Text,
-      ModuleType::Bytes => RequestedModuleType::Bytes,
       ModuleType::Other(ty) => RequestedModuleType::Other(ty.clone()),
     }
   }
@@ -684,8 +593,6 @@ impl std::fmt::Display for RequestedModuleType {
     match self {
       Self::None => write!(f, "None"),
       Self::Json => write!(f, "JSON"),
-      Self::Text => write!(f, "Text"),
-      Self::Bytes => write!(f, "Bytes"),
       Self::Other(ty) => write!(f, "Other({ty})"),
     }
   }
@@ -696,30 +603,9 @@ impl std::fmt::Display for RequestedModuleType {
 /// import assertions explicitly constrains an import to JSON, in
 /// which case this will have a `RequestedModuleType::Json`.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-pub(crate) struct ModuleReference {
+pub(crate) struct ModuleRequest {
   pub specifier: ModuleSpecifier,
   pub requested_module_type: RequestedModuleType,
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Hash)]
-pub(crate) enum ModuleImportPhase {
-  Evaluation,
-  Source,
-  Defer,
-}
-
-/// Describes a request for a module as parsed from the source code.
-/// Usually executable (`JavaScriptOrWasm`) is used, except when an
-/// import assertions explicitly constrains an import to JSON, in
-/// which case this will have a `RequestedModuleType::Json`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct ModuleRequest {
-  pub reference: ModuleReference,
-  /// None if this is a root request.
-  pub specifier_key: Option<String>,
-  /// None if this is a root request.
-  pub referrer_source_offset: Option<i32>,
-  pub phase: ModuleImportPhase,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -732,64 +618,26 @@ pub(crate) struct ModuleInfo {
   pub module_type: ModuleType,
 }
 
-#[derive(Debug, thiserror::Error, deno_error::JsError)]
-#[class(generic)]
-pub enum ModuleConcreteError {
-  #[error(
-    "Trying to create \"main\" module ({new_module:?}), when one already exists ({main_module:?})"
-  )]
-  MainModuleAlreadyExists {
-    main_module: String,
-    new_module: String,
-  },
-  #[error("Unable to get code cache from unbound module script")]
-  UnboundModuleScriptCodeCache,
-  #[class(inherit)]
-  #[error("{0}")]
-  WasmParse(wasm_dep_analyzer::ParseError),
-  #[error("Source code for Wasm module must be provided as bytes")]
-  WasmNotBytes,
-  #[error("Failed to compile Wasm module '{0}'")]
-  WasmCompile(String),
-  #[error("Importing '{0}' modules is not supported")]
-  UnsupportedKind(String),
-  #[error("Source code for Bytes module must be provided as bytes")]
-  BytesNotBytes,
-}
-
 #[derive(Debug)]
-pub enum ModuleError {
+pub(crate) enum ModuleError {
   Exception(v8::Global<v8::Value>),
-  Concrete(ModuleConcreteError),
-  Core(CoreError),
+  Other(Error),
 }
 
 impl ModuleError {
-  pub fn into_error(
+  pub fn into_any_error(
     self,
-    scope: &mut v8::PinScope,
+    scope: &mut v8::HandleScope,
     in_promise: bool,
     clear_error: bool,
-  ) -> CoreError {
+  ) -> AnyError {
     match self {
       ModuleError::Exception(exception) => {
         let exception = v8::Local::new(scope, exception);
-        CoreErrorKind::Js(exception_to_err(
-          scope,
-          exception,
-          in_promise,
-          clear_error,
-        ))
-        .into_box()
+        exception_to_err_result::<()>(scope, exception, in_promise, clear_error)
+          .unwrap_err()
       }
-      ModuleError::Core(error) => error,
-      ModuleError::Concrete(error) => CoreErrorKind::Module(error).into_box(),
+      ModuleError::Other(error) => error,
     }
-  }
-}
-
-impl From<ModuleConcreteError> for ModuleError {
-  fn from(value: ModuleConcreteError) -> Self {
-    ModuleError::Concrete(value)
   }
 }

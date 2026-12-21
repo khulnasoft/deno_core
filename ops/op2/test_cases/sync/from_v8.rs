@@ -1,16 +1,15 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 #![deny(warnings)]
 deno_ops_compile_test_runner::prelude!();
-use deno_core::FromV8 as FromV8Trait;
 use deno_core::v8;
+use deno_core::FromV8;
 
 struct Foo;
 
-impl<'a> FromV8Trait<'a> for Foo {
+impl<'a> FromV8<'a> for Foo {
   type Error = std::convert::Infallible;
   fn from_v8(
-    _scope: &mut v8::PinScope<'a, '_>,
+    _scope: &mut v8::HandleScope<'a>,
     _value: v8::Local<'a, v8::Value>,
   ) -> Result<Self, Self::Error> {
     Ok(Foo)
@@ -18,6 +17,7 @@ impl<'a> FromV8Trait<'a> for Foo {
 }
 
 #[op2]
-pub fn op_from_v8_arg(#[scoped] foo: Foo) {
+#[from_v8]
+pub fn op_from_v8_arg(#[from_v8] foo: Foo) {
   let _ = foo;
 }

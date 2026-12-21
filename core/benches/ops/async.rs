@@ -1,8 +1,7 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 use bencher::*;
+use deno_core::error::generic_error;
 use deno_core::*;
-use deno_error::JsErrorBox;
 use std::ffi::c_void;
 use tokio::runtime::Runtime;
 
@@ -27,15 +26,15 @@ deno_core::extension!(
   ],
 );
 
-#[op2(fast)]
-pub fn op_call_promise_resolver(scope: &mut v8::PinScope, f: &v8::Function) {
+#[op2]
+pub fn op_call_promise_resolver(scope: &mut v8::HandleScope, f: &v8::Function) {
   let recv = v8::undefined(scope).into();
   f.call(scope, recv, &[]);
 }
 
 #[op2]
 pub fn op_resolve_promise<'s>(
-  scope: &'s mut v8::PinScope,
+  scope: &'s mut v8::HandleScope,
 ) -> v8::Local<'s, v8::Promise> {
   let resolver = v8::PromiseResolver::new(scope).unwrap();
   let value = v8::undefined(scope).into();
@@ -51,10 +50,10 @@ pub fn op_make_external() -> *const c_void {
   std::ptr::null()
 }
 
-#[op2]
+#[op2(async)]
 pub async fn op_async_void() {}
 
-#[op2]
+#[op2(async)]
 pub async fn op_async_yield() {
   tokio::task::yield_now().await
 }
@@ -112,14 +111,14 @@ fn bench_op(
     .build()
     .unwrap();
   let mut runtime = JsRuntime::new(RuntimeOptions {
-    extensions: vec![testing::init()],
+    extensions: vec![testing::init_ops_and_esm()],
     // We need to feature gate this here to prevent IDE errors
     #[cfg(feature = "unsafe_runtime_options")]
     unsafe_expose_natives_and_gc: true,
     ..Default::default()
   });
   let err_mapper =
-    |err| JsErrorBox::generic(format!("{op} test failed ({call}): {err:?}"));
+    |err| generic_error(format!("{op} test failed ({call}): {err:?}"));
 
   let args = (0..arg_count)
     .map(|n| format!("arg{n}"))
@@ -146,13 +145,11 @@ fn bench_op(
   let run = runtime.execute_script("", ascii_str!("run()")).unwrap();
   #[allow(deprecated)]
   let bench = tokio.block_on(runtime.resolve_value(run)).unwrap();
-  let bench = {
-    deno_core::scope!(scope, &mut runtime);
-    let bench: v8::Local<v8::Function> =
-      v8::Local::new(scope, bench).try_into().unwrap();
-
-    v8::Global::new(scope, bench)
-  };
+  let mut scope = runtime.handle_scope();
+  let bench: v8::Local<v8::Function> =
+    v8::Local::new(&mut scope, bench).try_into().unwrap();
+  let bench = v8::Global::new(&mut scope, bench);
+  drop(scope);
   drop(guard);
   b.iter(move || do_benchmark(&bench, &tokio, &mut runtime));
 }

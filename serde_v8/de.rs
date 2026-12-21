@@ -1,10 +1,18 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
-use serde::Deserialize;
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 use serde::de::SeqAccess as _;
 use serde::de::Visitor;
 use serde::de::{self};
+use serde::Deserialize;
 
+use crate::error::Error;
+use crate::error::Result;
+use crate::keys::v8_struct_key;
+use crate::keys::KeyCache;
+use crate::magic;
+use crate::magic::transl8::visit_magic;
+use crate::magic::transl8::FromV8;
+use crate::magic::transl8::MagicType;
+use crate::payload::ValueType;
 use crate::AnyValue;
 use crate::BigInt;
 use crate::ByteString;
@@ -12,26 +20,17 @@ use crate::DetachedBuffer;
 use crate::JsBuffer;
 use crate::StringOrBuffer;
 use crate::U16String;
-use crate::error::Error;
-use crate::error::Result;
-use crate::keys::KeyCache;
-use crate::keys::v8_struct_key;
-use crate::magic;
-use crate::magic::transl8::FromV8;
-use crate::magic::transl8::MagicType;
-use crate::magic::transl8::visit_magic;
-use crate::payload::ValueType;
 
-pub struct Deserializer<'b, 's, 'i> {
-  input: v8::Local<'s, v8::Value>,
-  scope: &'b mut v8::PinScope<'s, 'i>,
+pub struct Deserializer<'a, 'b, 's> {
+  input: v8::Local<'a, v8::Value>,
+  scope: &'b mut v8::HandleScope<'s>,
   _key_cache: Option<&'b mut KeyCache>,
 }
 
-impl<'b, 's, 'i> Deserializer<'b, 's, 'i> {
+impl<'a, 'b, 's> Deserializer<'a, 'b, 's> {
   pub fn new(
-    scope: &'b mut v8::PinScope<'s, 'i>,
-    input: v8::Local<'s, v8::Value>,
+    scope: &'b mut v8::HandleScope<'s>,
+    input: v8::Local<'a, v8::Value>,
     key_cache: Option<&'b mut KeyCache>,
   ) -> Self {
     Deserializer {
@@ -43,9 +42,9 @@ impl<'b, 's, 'i> Deserializer<'b, 's, 'i> {
 }
 
 // from_v8 deserializes a v8::Value into a Deserializable / rust struct
-pub fn from_v8<'de, 'b, 's, 'i, T>(
-  scope: &'b mut v8::PinScope<'s, 'i>,
-  input: v8::Local<'s, v8::Value>,
+pub fn from_v8<'de, 'a, 'b, 's, T>(
+  scope: &'b mut v8::HandleScope<'s>,
+  input: v8::Local<'a, v8::Value>,
 ) -> Result<T>
 where
   T: Deserialize<'de>,
@@ -56,9 +55,9 @@ where
 }
 
 // like from_v8 except accepts a KeyCache to optimize struct key decoding
-pub fn from_v8_cached<'de, 'b, 's, 'i, T>(
-  scope: &'b mut v8::PinScope<'s, 'i>,
-  input: v8::Local<'s, v8::Value>,
+pub fn from_v8_cached<'de, 'a, 'b, 's, T>(
+  scope: &'b mut v8::HandleScope<'s>,
+  input: v8::Local<'a, v8::Value>,
   key_cache: &mut KeyCache,
 ) -> Result<T>
 where
@@ -107,7 +106,9 @@ macro_rules! deserialize_unsigned {
   };
 }
 
-impl<'de> de::Deserializer<'de> for &'_ mut Deserializer<'_, '_, '_> {
+impl<'de, 'a, 'b, 's, 'x> de::Deserializer<'de>
+  for &'x mut Deserializer<'a, 'b, 's>
+{
   type Error = Error;
 
   fn deserialize_any<V>(self, visitor: V) -> Result<V::Value>
@@ -199,7 +200,6 @@ impl<'de> de::Deserializer<'de> for &'_ mut Deserializer<'_, '_, '_> {
     V: Visitor<'de>,
   {
     if self.input.is_string() || self.input.is_string_object() {
-      // fixme: this unwrap is not safe because stringifier could have thrown
       let v8_string = self.input.to_string(self.scope).unwrap();
       let string = to_utf8(v8_string, self.scope);
       visitor.visit_string(string)
@@ -265,10 +265,10 @@ impl<'de> de::Deserializer<'de> for &'_ mut Deserializer<'_, '_, '_> {
   where
     V: Visitor<'de>,
   {
-    let obj = v8::Local::<v8::Object>::try_from(self.input)
-      .map_err(|_| Error::ExpectedObject(self.input.type_repr()))?;
-    if let Ok(array) = v8::Local::<v8::Array>::try_from(obj) {
+    let obj = v8::Local::<v8::Object>::try_from(self.input).unwrap();
+    if obj.is_array() {
       // If the obj is an array fail if it's length differs from the tuple length
+      let array = v8::Local::<v8::Array>::try_from(self.input).unwrap();
       let array_len = array.length() as usize;
       if array_len != len {
         return Err(Error::LengthMismatch(array_len, len));
@@ -298,8 +298,10 @@ impl<'de> de::Deserializer<'de> for &'_ mut Deserializer<'_, '_, '_> {
     let obj = v8::Local::<v8::Object>::try_from(self.input)
       .map_err(|_| Error::ExpectedObject(self.input.type_repr()))?;
 
-    if let Ok(map) = v8::Local::<v8::Map>::try_from(self.input) {
-      let pairs_array = map.as_array(self.scope);
+    if v8::Local::<v8::Map>::try_from(self.input).is_ok() {
+      let pairs_array = v8::Local::<v8::Map>::try_from(self.input)
+        .unwrap()
+        .as_array(self.scope);
       let map = MapPairsAccess {
         pos: 0,
         len: pairs_array.length(),
@@ -392,7 +394,9 @@ impl<'de> de::Deserializer<'de> for &'_ mut Deserializer<'_, '_, '_> {
       })
     }
     // Struct or tuple variant
-    else if let Ok(obj) = v8::Local::<v8::Object>::try_from(self.input) {
+    else if self.input.is_object() {
+      // Assume object
+      let obj = v8::Local::<v8::Object>::try_from(self.input).unwrap();
       // Unpack single-key
       let tag = {
         let prop_names =
@@ -403,11 +407,9 @@ impl<'de> de::Deserializer<'de> for &'_ mut Deserializer<'_, '_, '_> {
         if prop_names_len != 1 {
           return Err(Error::LengthMismatch(prop_names_len as usize, 1));
         }
-        // fixme: this unwrap  is not safe because of proxies
         prop_names.get_index(self.scope, 0).unwrap()
       };
 
-      // fixme: this unwrap  is not safe because of proxies
       let payload = obj.get(self.scope, tag).unwrap();
       visitor.visit_enum(EnumAccess {
         scope: self.scope,
@@ -454,16 +456,16 @@ impl<'de> de::Deserializer<'de> for &'_ mut Deserializer<'_, '_, '_> {
   }
 }
 
-struct MapObjectAccess<'a, 's, 'i> {
+struct MapObjectAccess<'a, 's> {
   obj: v8::Local<'a, v8::Object>,
-  keys: SeqAccess<'a, 's, 'i>,
+  keys: SeqAccess<'a, 's>,
   next_value: Option<v8::Local<'s, v8::Value>>,
 }
 
-impl<'a, 's, 'i> MapObjectAccess<'a, 's, 'i> {
+impl<'a, 's> MapObjectAccess<'a, 's> {
   pub fn new(
     obj: v8::Local<'a, v8::Object>,
-    scope: &'a mut v8::PinScope<'s, 'i>,
+    scope: &'a mut v8::HandleScope<'s>,
   ) -> Self {
     let keys = match obj.get_own_property_names(
       scope,
@@ -483,7 +485,7 @@ impl<'a, 's, 'i> MapObjectAccess<'a, 's, 'i> {
   }
 }
 
-impl<'de> de::MapAccess<'de> for MapObjectAccess<'_, '_, '_> {
+impl<'de> de::MapAccess<'de> for MapObjectAccess<'_, '_> {
   type Error = Error;
 
   fn next_key_seed<K: de::DeserializeSeed<'de>>(
@@ -521,14 +523,14 @@ impl<'de> de::MapAccess<'de> for MapObjectAccess<'_, '_, '_> {
   }
 }
 
-struct MapPairsAccess<'a, 's, 'i> {
+struct MapPairsAccess<'a, 's> {
   obj: v8::Local<'a, v8::Array>,
   pos: u32,
   len: u32,
-  scope: &'a mut v8::PinScope<'s, 'i>,
+  scope: &'a mut v8::HandleScope<'s>,
 }
 
-impl<'de> de::MapAccess<'de> for MapPairsAccess<'_, '_, '_> {
+impl<'de> de::MapAccess<'de> for MapPairsAccess<'_, '_> {
   type Error = Error;
 
   fn next_key_seed<K: de::DeserializeSeed<'de>>(
@@ -562,14 +564,14 @@ impl<'de> de::MapAccess<'de> for MapPairsAccess<'_, '_, '_> {
   }
 }
 
-struct StructAccess<'a, 's, 'i> {
+struct StructAccess<'a, 's> {
   obj: v8::Local<'a, v8::Object>,
-  scope: &'a mut v8::PinScope<'s, 'i>,
+  scope: &'a mut v8::HandleScope<'s>,
   keys: std::slice::Iter<'static, &'static str>,
   next_value: Option<v8::Local<'s, v8::Value>>,
 }
 
-impl<'de> de::MapAccess<'de> for StructAccess<'_, '_, '_> {
+impl<'de> de::MapAccess<'de> for StructAccess<'_, '_> {
   type Error = Error;
 
   fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>>
@@ -603,23 +605,23 @@ impl<'de> de::MapAccess<'de> for StructAccess<'_, '_, '_> {
   }
 }
 
-struct SeqAccess<'a, 's, 'i> {
+struct SeqAccess<'a, 's> {
   obj: v8::Local<'a, v8::Object>,
-  scope: &'a mut v8::PinScope<'s, 'i>,
+  scope: &'a mut v8::HandleScope<'s>,
   range: std::ops::Range<u32>,
 }
 
-impl<'a, 's, 'i> SeqAccess<'a, 's, 'i> {
+impl<'a, 's> SeqAccess<'a, 's> {
   pub fn new(
     obj: v8::Local<'a, v8::Object>,
-    scope: &'a mut v8::PinScope<'s, 'i>,
+    scope: &'a mut v8::HandleScope<'s>,
     range: std::ops::Range<u32>,
   ) -> Self {
     Self { obj, scope, range }
   }
 }
 
-impl<'de> de::SeqAccess<'de> for SeqAccess<'_, '_, '_> {
+impl<'de> de::SeqAccess<'de> for SeqAccess<'_, '_> {
   type Error = Error;
 
   fn next_element_seed<T: de::DeserializeSeed<'de>>(
@@ -627,7 +629,6 @@ impl<'de> de::SeqAccess<'de> for SeqAccess<'_, '_, '_> {
     seed: T,
   ) -> Result<Option<T::Value>> {
     if let Some(pos) = self.range.next() {
-      // fixme: this unwrap  is not safe because of proxies
       let val = self.obj.get_index(self.scope, pos).unwrap();
       let mut deserializer = Deserializer::new(self.scope, val, None);
       seed.deserialize(&mut deserializer).map(Some)
@@ -641,16 +642,16 @@ impl<'de> de::SeqAccess<'de> for SeqAccess<'_, '_, '_> {
   }
 }
 
-struct EnumAccess<'b, 's, 'i> {
-  tag: v8::Local<'s, v8::Value>,
-  payload: v8::Local<'s, v8::Value>,
-  scope: &'b mut v8::PinScope<'s, 'i>,
+struct EnumAccess<'a, 'b, 's> {
+  tag: v8::Local<'a, v8::Value>,
+  payload: v8::Local<'a, v8::Value>,
+  scope: &'b mut v8::HandleScope<'s>,
   // p1: std::marker::PhantomData<&'x ()>,
 }
 
-impl<'de, 'b, 's, 'i> de::EnumAccess<'de> for EnumAccess<'b, 's, 'i> {
+impl<'de, 'a, 'b, 's> de::EnumAccess<'de> for EnumAccess<'a, 'b, 's> {
   type Error = Error;
-  type Variant = VariantDeserializer<'b, 's, 'i>;
+  type Variant = VariantDeserializer<'a, 'b, 's>;
 
   fn variant_seed<V: de::DeserializeSeed<'de>>(
     self,
@@ -660,7 +661,7 @@ impl<'de, 'b, 's, 'i> de::EnumAccess<'de> for EnumAccess<'b, 's, 'i> {
       let mut dtag = Deserializer::new(self.scope, self.tag, None);
       seed.deserialize(&mut dtag)
     };
-    let dpayload = VariantDeserializer::<'b, 's, 'i> {
+    let dpayload = VariantDeserializer::<'a, 'b, 's> {
       scope: self.scope,
       value: self.payload,
     };
@@ -669,12 +670,14 @@ impl<'de, 'b, 's, 'i> de::EnumAccess<'de> for EnumAccess<'b, 's, 'i> {
   }
 }
 
-struct VariantDeserializer<'b, 's, 'i> {
-  value: v8::Local<'s, v8::Value>,
-  scope: &'b mut v8::PinScope<'s, 'i>,
+struct VariantDeserializer<'a, 'b, 's> {
+  value: v8::Local<'a, v8::Value>,
+  scope: &'b mut v8::HandleScope<'s>,
 }
 
-impl<'de> de::VariantAccess<'de> for VariantDeserializer<'_, '_, '_> {
+impl<'de, 'a, 'b, 's> de::VariantAccess<'de>
+  for VariantDeserializer<'a, 'b, 's>
+{
   type Error = Error;
 
   fn unit_variant(self) -> Result<()> {
@@ -728,13 +731,16 @@ fn bigint_to_f64(b: v8::Local<v8::BigInt>) -> f64 {
   sign * x
 }
 
-pub fn to_utf8(s: v8::Local<v8::String>, scope: &mut v8::PinScope) -> String {
+pub fn to_utf8(
+  s: v8::Local<v8::String>,
+  scope: &mut v8::HandleScope,
+) -> String {
   to_utf8_fast(s, scope).unwrap_or_else(|| to_utf8_slow(s, scope))
 }
 
 fn to_utf8_fast(
   s: v8::Local<v8::String>,
-  scope: &mut v8::PinScope,
+  scope: &mut v8::HandleScope,
 ) -> Option<String> {
   // Over-allocate by 20% to avoid checking string twice
   let str_chars = s.length();
@@ -742,11 +748,12 @@ fn to_utf8_fast(
   let mut buf = Vec::with_capacity(capacity);
 
   let mut nchars = 0;
-  let bytes_len = s.write_utf8_uninit_v2(
+  let bytes_len = s.write_utf8_uninit(
     scope,
     buf.spare_capacity_mut(),
-    v8::WriteFlags::kReplaceInvalidUtf8,
     Some(&mut nchars),
+    v8::WriteOptions::NO_NULL_TERMINATION
+      | v8::WriteOptions::REPLACE_INVALID_UTF8,
   );
 
   if nchars < str_chars {
@@ -760,20 +767,24 @@ fn to_utf8_fast(
   }
 }
 
-fn to_utf8_slow(s: v8::Local<v8::String>, scope: &mut v8::PinScope) -> String {
+fn to_utf8_slow(
+  s: v8::Local<v8::String>,
+  scope: &mut v8::HandleScope,
+) -> String {
   let capacity = s.utf8_length(scope);
   let mut buf = Vec::with_capacity(capacity);
 
-  s.write_utf8_uninit_v2(
+  let bytes_len = s.write_utf8_uninit(
     scope,
     buf.spare_capacity_mut(),
-    v8::WriteFlags::kReplaceInvalidUtf8,
     None,
+    v8::WriteOptions::NO_NULL_TERMINATION
+      | v8::WriteOptions::REPLACE_INVALID_UTF8,
   );
 
   // SAFETY: write_utf8_uninit guarantees `bytes_len` bytes are initialized & valid utf8
   unsafe {
-    buf.set_len(capacity);
+    buf.set_len(bytes_len);
     String::from_utf8_unchecked(buf)
   }
 }

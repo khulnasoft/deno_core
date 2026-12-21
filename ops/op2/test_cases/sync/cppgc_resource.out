@@ -10,42 +10,25 @@ const fn op_cppgc_object() -> ::deno_core::_ops::OpDecl {
             ::deno_core::__op_name_fast!(op_cppgc_object),
             false,
             false,
-            false,
             1usize as u8,
-            false,
             Self::v8_fn_ptr as _,
             Self::v8_fn_ptr_metrics as _,
-            ::deno_core::AccessorType::None,
             Some({
-                use deno_core::v8::fast_api::Type as CType;
-                use deno_core::v8;
-                deno_core::v8::fast_api::CFunction::new(
-                    Self::v8_fn_ptr_fast as _,
-                    &deno_core::v8::fast_api::CFunctionInfo::new(
-                        CType::Void.as_info(),
-                        &[
-                            CType::V8Value.as_info(),
-                            CType::V8Value.as_info(),
-                            CType::CallbackOptions.as_info(),
-                        ],
-                        deno_core::v8::fast_api::Int64Representation::BigInt,
-                    ),
+                use deno_core::v8::fast_api::Type;
+                use deno_core::v8::fast_api::CType;
+                deno_core::v8::fast_api::FastFunction::new_with_bigint(
+                    &[Type::V8Value, Type::V8Value, Type::CallbackOptions],
+                    CType::Void,
+                    Self::v8_fn_ptr_fast as *const ::std::ffi::c_void,
                 )
             }),
             Some({
-                use deno_core::v8::fast_api::Type as CType;
-                use deno_core::v8;
-                deno_core::v8::fast_api::CFunction::new(
-                    Self::v8_fn_ptr_fast_metrics as _,
-                    &deno_core::v8::fast_api::CFunctionInfo::new(
-                        CType::Void.as_info(),
-                        &[
-                            CType::V8Value.as_info(),
-                            CType::V8Value.as_info(),
-                            CType::CallbackOptions.as_info(),
-                        ],
-                        deno_core::v8::fast_api::Int64Representation::BigInt,
-                    ),
+                use deno_core::v8::fast_api::Type;
+                use deno_core::v8::fast_api::CType;
+                deno_core::v8::fast_api::FastFunction::new_with_bigint(
+                    &[Type::V8Value, Type::V8Value, Type::CallbackOptions],
+                    CType::Void,
+                    Self::v8_fn_ptr_fast_metrics as *const ::std::ffi::c_void,
                 )
             }),
             ::deno_core::OpMetadata {
@@ -55,7 +38,7 @@ const fn op_cppgc_object() -> ::deno_core::_ops::OpDecl {
     }
     impl op_cppgc_object {
         pub const fn name() -> &'static str {
-            <Self as deno_core::_ops::Op>::NAME
+            stringify!(op_cppgc_object)
         }
         #[allow(clippy::too_many_arguments)]
         extern "C" fn v8_fn_ptr_fast_metrics<'s>(
@@ -71,7 +54,7 @@ const fn op_cppgc_object() -> ::deno_core::_ops::OpDecl {
             let opctx: &'s _ = unsafe {
                 &*(deno_core::v8::Local::<
                     deno_core::v8::External,
-                >::cast_unchecked(unsafe { fast_api_callback_options.data })
+                >::cast(unsafe { fast_api_callback_options.data.data })
                     .value() as *const deno_core::_ops::OpCtx)
             };
             deno_core::_ops::dispatch_metrics_fast(
@@ -100,29 +83,26 @@ const fn op_cppgc_object() -> ::deno_core::_ops::OpDecl {
             let fast_api_callback_options: &'s mut _ = unsafe {
                 &mut *fast_api_callback_options
             };
-            let mut scope = unsafe { fast_api_callback_options.isolate_unchecked_mut() };
+            let mut scope = unsafe {
+                if !this.is_object() {
+                    fast_api_callback_options.fallback = true;
+                    return unsafe { std::mem::zeroed() };
+                }
+                deno_core::v8::CallbackScope::new(this)
+            };
             let result = {
-                let Some(arg0) = deno_core::_ops::try_unwrap_cppgc_object::<
+                let handle_ = deno_core::_ops::try_unwrap_cppgc_object::<
                     Wrap,
-                >(&mut scope, arg0) else {
-                    {
-                        let scope = ::std::pin::pin!(
-                            unsafe { deno_core::v8::CallbackScope::new(& *
-                            fast_api_callback_options) }
-                        );
-                        let mut scope = scope.init();
-                        deno_core::_ops::throw_error_one_byte(
-                            &mut scope,
-                            "expected Path { leading_colon: None, segments: [PathSegment { ident: Ident(Wrap), arguments: PathArguments::None }] }",
-                        );
-                        return unsafe { std::mem::zeroed() };
-                    }
+                >(&mut scope, arg0);
+                let Some(arg0) = handle_.borrow() else {
+                    fast_api_callback_options.fallback = true;
+                    return unsafe { std::mem::zeroed() };
                 };
-                let arg0 = unsafe { arg0.as_ref() };
                 Self::call(arg0)
             };
             result as _
         }
+        #[inline(always)]
         fn slow_function_impl<'s>(
             info: &'s deno_core::v8::FunctionCallbackInfo,
         ) -> usize {
@@ -130,23 +110,27 @@ const fn op_cppgc_object() -> ::deno_core::_ops::OpDecl {
             let _reentrancy_check_guard = deno_core::_ops::reentrancy_check(
                 &<Self as deno_core::_ops::Op>::DECL,
             );
-            let scope = ::std::pin::pin!(
-                unsafe { deno_core::v8::CallbackScope::new(info) }
-            );
-            let mut scope = scope.init();
+            let mut scope = unsafe { deno_core::v8::CallbackScope::new(info) };
             let mut rv = deno_core::v8::ReturnValue::from_function_callback_info(info);
             let args = deno_core::v8::FunctionCallbackArguments::from_function_callback_info(
                 info,
             );
             let result = {
                 let arg0 = args.get(0usize as i32);
-                let Some(arg0) = deno_core::_ops::try_unwrap_cppgc_object::<
+                let handle_ = deno_core::_ops::try_unwrap_cppgc_object::<
                     Wrap,
-                >(&mut scope, arg0) else {
-                    deno_core::_ops::throw_error_one_byte_info(&info, "expected Wrap");
+                >(&mut scope, arg0);
+                let Some(arg0) = handle_.borrow() else {
+                    let msg = deno_core::v8::String::new_from_one_byte(
+                            &mut scope,
+                            "expected Wrap".as_bytes(),
+                            deno_core::v8::NewStringType::Normal,
+                        )
+                        .unwrap();
+                    let exc = deno_core::v8::Exception::type_error(&mut scope, msg);
+                    scope.throw_exception(exc);
                     return 1;
                 };
-                let arg0 = unsafe { arg0.as_ref() };
                 Self::call(arg0)
             };
             deno_core::_ops::RustToV8RetVal::to_v8_rv(result, &mut rv);
@@ -164,9 +148,7 @@ const fn op_cppgc_object() -> ::deno_core::_ops::OpDecl {
                 info,
             );
             let opctx: &'s _ = unsafe {
-                &*(deno_core::v8::Local::<
-                    deno_core::v8::External,
-                >::cast_unchecked(args.data())
+                &*(deno_core::v8::Local::<deno_core::v8::External>::cast(args.data())
                     .value() as *const deno_core::_ops::OpCtx)
             };
             deno_core::_ops::dispatch_metrics_slow(
@@ -188,7 +170,7 @@ const fn op_cppgc_object() -> ::deno_core::_ops::OpDecl {
         }
     }
     impl op_cppgc_object {
-        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
         fn call(_resource: &Wrap) {}
     }
     <op_cppgc_object as ::deno_core::_ops::Op>::DECL
@@ -206,42 +188,25 @@ const fn op_option_cppgc_object() -> ::deno_core::_ops::OpDecl {
             ::deno_core::__op_name_fast!(op_option_cppgc_object),
             false,
             false,
-            false,
             1usize as u8,
-            false,
             Self::v8_fn_ptr as _,
             Self::v8_fn_ptr_metrics as _,
-            ::deno_core::AccessorType::None,
             Some({
-                use deno_core::v8::fast_api::Type as CType;
-                use deno_core::v8;
-                deno_core::v8::fast_api::CFunction::new(
-                    Self::v8_fn_ptr_fast as _,
-                    &deno_core::v8::fast_api::CFunctionInfo::new(
-                        CType::Void.as_info(),
-                        &[
-                            CType::V8Value.as_info(),
-                            CType::V8Value.as_info(),
-                            CType::CallbackOptions.as_info(),
-                        ],
-                        deno_core::v8::fast_api::Int64Representation::BigInt,
-                    ),
+                use deno_core::v8::fast_api::Type;
+                use deno_core::v8::fast_api::CType;
+                deno_core::v8::fast_api::FastFunction::new_with_bigint(
+                    &[Type::V8Value, Type::V8Value, Type::CallbackOptions],
+                    CType::Void,
+                    Self::v8_fn_ptr_fast as *const ::std::ffi::c_void,
                 )
             }),
             Some({
-                use deno_core::v8::fast_api::Type as CType;
-                use deno_core::v8;
-                deno_core::v8::fast_api::CFunction::new(
-                    Self::v8_fn_ptr_fast_metrics as _,
-                    &deno_core::v8::fast_api::CFunctionInfo::new(
-                        CType::Void.as_info(),
-                        &[
-                            CType::V8Value.as_info(),
-                            CType::V8Value.as_info(),
-                            CType::CallbackOptions.as_info(),
-                        ],
-                        deno_core::v8::fast_api::Int64Representation::BigInt,
-                    ),
+                use deno_core::v8::fast_api::Type;
+                use deno_core::v8::fast_api::CType;
+                deno_core::v8::fast_api::FastFunction::new_with_bigint(
+                    &[Type::V8Value, Type::V8Value, Type::CallbackOptions],
+                    CType::Void,
+                    Self::v8_fn_ptr_fast_metrics as *const ::std::ffi::c_void,
                 )
             }),
             ::deno_core::OpMetadata {
@@ -251,7 +216,7 @@ const fn op_option_cppgc_object() -> ::deno_core::_ops::OpDecl {
     }
     impl op_option_cppgc_object {
         pub const fn name() -> &'static str {
-            <Self as deno_core::_ops::Op>::NAME
+            stringify!(op_option_cppgc_object)
         }
         #[allow(clippy::too_many_arguments)]
         extern "C" fn v8_fn_ptr_fast_metrics<'s>(
@@ -267,7 +232,7 @@ const fn op_option_cppgc_object() -> ::deno_core::_ops::OpDecl {
             let opctx: &'s _ = unsafe {
                 &*(deno_core::v8::Local::<
                     deno_core::v8::External,
-                >::cast_unchecked(unsafe { fast_api_callback_options.data })
+                >::cast(unsafe { fast_api_callback_options.data.data })
                     .value() as *const deno_core::_ops::OpCtx)
             };
             deno_core::_ops::dispatch_metrics_fast(
@@ -296,33 +261,37 @@ const fn op_option_cppgc_object() -> ::deno_core::_ops::OpDecl {
             let fast_api_callback_options: &'s mut _ = unsafe {
                 &mut *fast_api_callback_options
             };
-            let mut scope = unsafe { fast_api_callback_options.isolate_unchecked_mut() };
+            let mut scope = unsafe {
+                if !this.is_object() {
+                    fast_api_callback_options.fallback = true;
+                    return unsafe { std::mem::zeroed() };
+                }
+                deno_core::v8::CallbackScope::new(this)
+            };
             let result = {
+                let mut handle_ = deno_core::v8::cppgc::Member::empty();
                 let arg0 = if arg0.is_null_or_undefined() {
                     None
-                } else if let Some(arg0) = deno_core::_ops::try_unwrap_cppgc_object::<
-                    Wrap,
-                >(&mut scope, arg0) {
-                    Some(arg0)
                 } else {
-                    {
-                        let scope = ::std::pin::pin!(
-                            unsafe { deno_core::v8::CallbackScope::new(& *
-                            fast_api_callback_options) }
+                    handle_
+                        .set(
+                            &deno_core::_ops::try_unwrap_cppgc_object::<
+                                Wrap,
+                            >(&mut scope, arg0),
                         );
-                        let mut scope = scope.init();
-                        deno_core::_ops::throw_error_one_byte(
-                            &mut scope,
-                            "expected Wrap",
-                        );
-                        return unsafe { std::mem::zeroed() };
+                    match handle_.borrow() {
+                        Some(r) => Some(r),
+                        None => {
+                            fast_api_callback_options.fallback = true;
+                            return unsafe { std::mem::zeroed() };
+                        }
                     }
                 };
-                let arg0 = unsafe { arg0.as_ref().map(|a| a.as_ref()) };
                 Self::call(arg0)
             };
             result as _
         }
+        #[inline(always)]
         fn slow_function_impl<'s>(
             info: &'s deno_core::v8::FunctionCallbackInfo,
         ) -> usize {
@@ -330,27 +299,41 @@ const fn op_option_cppgc_object() -> ::deno_core::_ops::OpDecl {
             let _reentrancy_check_guard = deno_core::_ops::reentrancy_check(
                 &<Self as deno_core::_ops::Op>::DECL,
             );
-            let scope = ::std::pin::pin!(
-                unsafe { deno_core::v8::CallbackScope::new(info) }
-            );
-            let mut scope = scope.init();
+            let mut scope = unsafe { deno_core::v8::CallbackScope::new(info) };
             let mut rv = deno_core::v8::ReturnValue::from_function_callback_info(info);
             let args = deno_core::v8::FunctionCallbackArguments::from_function_callback_info(
                 info,
             );
             let result = {
                 let arg0 = args.get(0usize as i32);
+                let mut handle_ = deno_core::v8::cppgc::Member::empty();
                 let arg0 = if arg0.is_null_or_undefined() {
                     None
-                } else if let Some(arg0) = deno_core::_ops::try_unwrap_cppgc_object::<
-                    Wrap,
-                >(&mut scope, arg0) {
-                    Some(arg0)
                 } else {
-                    deno_core::_ops::throw_error_one_byte_info(&info, "expected Wrap");
-                    return 1;
+                    handle_
+                        .set(
+                            &deno_core::_ops::try_unwrap_cppgc_object::<
+                                Wrap,
+                            >(&mut scope, arg0),
+                        );
+                    match handle_.borrow() {
+                        Some(r) => Some(r),
+                        None => {
+                            let msg = deno_core::v8::String::new_from_one_byte(
+                                    &mut scope,
+                                    "expected Wrap".as_bytes(),
+                                    deno_core::v8::NewStringType::Normal,
+                                )
+                                .unwrap();
+                            let exc = deno_core::v8::Exception::type_error(
+                                &mut scope,
+                                msg,
+                            );
+                            scope.throw_exception(exc);
+                            return 1;
+                        }
+                    }
                 };
-                let arg0 = unsafe { arg0.as_ref().map(|a| a.as_ref()) };
                 Self::call(arg0)
             };
             deno_core::_ops::RustToV8RetVal::to_v8_rv(result, &mut rv);
@@ -368,9 +351,7 @@ const fn op_option_cppgc_object() -> ::deno_core::_ops::OpDecl {
                 info,
             );
             let opctx: &'s _ = unsafe {
-                &*(deno_core::v8::Local::<
-                    deno_core::v8::External,
-                >::cast_unchecked(args.data())
+                &*(deno_core::v8::Local::<deno_core::v8::External>::cast(args.data())
                     .value() as *const deno_core::_ops::OpCtx)
             };
             deno_core::_ops::dispatch_metrics_slow(
@@ -392,7 +373,7 @@ const fn op_option_cppgc_object() -> ::deno_core::_ops::OpDecl {
         }
     }
     impl op_option_cppgc_object {
-        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
         fn call(_resource: Option<&Wrap>) {}
     }
     <op_option_cppgc_object as ::deno_core::_ops::Op>::DECL
@@ -410,12 +391,9 @@ const fn op_make_cppgc_object() -> ::deno_core::_ops::OpDecl {
             ::deno_core::__op_name_fast!(op_make_cppgc_object),
             false,
             false,
-            false,
             0usize as u8,
-            false,
             Self::v8_fn_ptr as _,
             Self::v8_fn_ptr_metrics as _,
-            ::deno_core::AccessorType::None,
             None,
             None,
             ::deno_core::OpMetadata {
@@ -425,8 +403,9 @@ const fn op_make_cppgc_object() -> ::deno_core::_ops::OpDecl {
     }
     impl op_make_cppgc_object {
         pub const fn name() -> &'static str {
-            <Self as deno_core::_ops::Op>::NAME
+            stringify!(op_make_cppgc_object)
         }
+        #[inline(always)]
         fn slow_function_impl<'s>(
             info: &'s deno_core::v8::FunctionCallbackInfo,
         ) -> usize {
@@ -434,10 +413,7 @@ const fn op_make_cppgc_object() -> ::deno_core::_ops::OpDecl {
             let _reentrancy_check_guard = deno_core::_ops::reentrancy_check(
                 &<Self as deno_core::_ops::Op>::DECL,
             );
-            let scope = ::std::pin::pin!(
-                unsafe { deno_core::v8::CallbackScope::new(info) }
-            );
-            let mut scope = scope.init();
+            let mut scope = unsafe { deno_core::v8::CallbackScope::new(info) };
             let mut rv = deno_core::v8::ReturnValue::from_function_callback_info(info);
             let result = { Self::call() };
             rv.set(
@@ -463,9 +439,7 @@ const fn op_make_cppgc_object() -> ::deno_core::_ops::OpDecl {
                 info,
             );
             let opctx: &'s _ = unsafe {
-                &*(deno_core::v8::Local::<
-                    deno_core::v8::External,
-                >::cast_unchecked(args.data())
+                &*(deno_core::v8::Local::<deno_core::v8::External>::cast(args.data())
                     .value() as *const deno_core::_ops::OpCtx)
             };
             deno_core::_ops::dispatch_metrics_slow(
@@ -487,7 +461,7 @@ const fn op_make_cppgc_object() -> ::deno_core::_ops::OpDecl {
         }
     }
     impl op_make_cppgc_object {
-        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
         fn call() -> Wrap {
             Wrap
         }
@@ -507,42 +481,25 @@ const fn op_use_cppgc_object() -> ::deno_core::_ops::OpDecl {
             ::deno_core::__op_name_fast!(op_use_cppgc_object),
             false,
             false,
-            false,
             1usize as u8,
-            false,
             Self::v8_fn_ptr as _,
             Self::v8_fn_ptr_metrics as _,
-            ::deno_core::AccessorType::None,
             Some({
-                use deno_core::v8::fast_api::Type as CType;
-                use deno_core::v8;
-                deno_core::v8::fast_api::CFunction::new(
-                    Self::v8_fn_ptr_fast as _,
-                    &deno_core::v8::fast_api::CFunctionInfo::new(
-                        CType::Void.as_info(),
-                        &[
-                            CType::V8Value.as_info(),
-                            CType::V8Value.as_info(),
-                            CType::CallbackOptions.as_info(),
-                        ],
-                        deno_core::v8::fast_api::Int64Representation::BigInt,
-                    ),
+                use deno_core::v8::fast_api::Type;
+                use deno_core::v8::fast_api::CType;
+                deno_core::v8::fast_api::FastFunction::new_with_bigint(
+                    &[Type::V8Value, Type::V8Value, Type::CallbackOptions],
+                    CType::Void,
+                    Self::v8_fn_ptr_fast as *const ::std::ffi::c_void,
                 )
             }),
             Some({
-                use deno_core::v8::fast_api::Type as CType;
-                use deno_core::v8;
-                deno_core::v8::fast_api::CFunction::new(
-                    Self::v8_fn_ptr_fast_metrics as _,
-                    &deno_core::v8::fast_api::CFunctionInfo::new(
-                        CType::Void.as_info(),
-                        &[
-                            CType::V8Value.as_info(),
-                            CType::V8Value.as_info(),
-                            CType::CallbackOptions.as_info(),
-                        ],
-                        deno_core::v8::fast_api::Int64Representation::BigInt,
-                    ),
+                use deno_core::v8::fast_api::Type;
+                use deno_core::v8::fast_api::CType;
+                deno_core::v8::fast_api::FastFunction::new_with_bigint(
+                    &[Type::V8Value, Type::V8Value, Type::CallbackOptions],
+                    CType::Void,
+                    Self::v8_fn_ptr_fast_metrics as *const ::std::ffi::c_void,
                 )
             }),
             ::deno_core::OpMetadata {
@@ -552,7 +509,7 @@ const fn op_use_cppgc_object() -> ::deno_core::_ops::OpDecl {
     }
     impl op_use_cppgc_object {
         pub const fn name() -> &'static str {
-            <Self as deno_core::_ops::Op>::NAME
+            stringify!(op_use_cppgc_object)
         }
         #[allow(clippy::too_many_arguments)]
         extern "C" fn v8_fn_ptr_fast_metrics<'s>(
@@ -568,7 +525,7 @@ const fn op_use_cppgc_object() -> ::deno_core::_ops::OpDecl {
             let opctx: &'s _ = unsafe {
                 &*(deno_core::v8::Local::<
                     deno_core::v8::External,
-                >::cast_unchecked(unsafe { fast_api_callback_options.data })
+                >::cast(unsafe { fast_api_callback_options.data.data })
                     .value() as *const deno_core::_ops::OpCtx)
             };
             deno_core::_ops::dispatch_metrics_fast(
@@ -597,29 +554,26 @@ const fn op_use_cppgc_object() -> ::deno_core::_ops::OpDecl {
             let fast_api_callback_options: &'s mut _ = unsafe {
                 &mut *fast_api_callback_options
             };
-            let mut scope = unsafe { fast_api_callback_options.isolate_unchecked_mut() };
+            let mut scope = unsafe {
+                if !this.is_object() {
+                    fast_api_callback_options.fallback = true;
+                    return unsafe { std::mem::zeroed() };
+                }
+                deno_core::v8::CallbackScope::new(this)
+            };
             let result = {
-                let Some(arg0) = deno_core::_ops::try_unwrap_cppgc_object::<
+                let handle_ = deno_core::_ops::try_unwrap_cppgc_object::<
                     Wrap,
-                >(&mut scope, arg0) else {
-                    {
-                        let scope = ::std::pin::pin!(
-                            unsafe { deno_core::v8::CallbackScope::new(& *
-                            fast_api_callback_options) }
-                        );
-                        let mut scope = scope.init();
-                        deno_core::_ops::throw_error_one_byte(
-                            &mut scope,
-                            "expected Path { leading_colon: None, segments: [PathSegment { ident: Ident(Wrap), arguments: PathArguments::None }] }",
-                        );
-                        return unsafe { std::mem::zeroed() };
-                    }
+                >(&mut scope, arg0);
+                let Some(arg0) = handle_.borrow() else {
+                    fast_api_callback_options.fallback = true;
+                    return unsafe { std::mem::zeroed() };
                 };
-                let arg0 = unsafe { arg0.as_ref() };
                 Self::call(arg0)
             };
             result as _
         }
+        #[inline(always)]
         fn slow_function_impl<'s>(
             info: &'s deno_core::v8::FunctionCallbackInfo,
         ) -> usize {
@@ -627,23 +581,27 @@ const fn op_use_cppgc_object() -> ::deno_core::_ops::OpDecl {
             let _reentrancy_check_guard = deno_core::_ops::reentrancy_check(
                 &<Self as deno_core::_ops::Op>::DECL,
             );
-            let scope = ::std::pin::pin!(
-                unsafe { deno_core::v8::CallbackScope::new(info) }
-            );
-            let mut scope = scope.init();
+            let mut scope = unsafe { deno_core::v8::CallbackScope::new(info) };
             let mut rv = deno_core::v8::ReturnValue::from_function_callback_info(info);
             let args = deno_core::v8::FunctionCallbackArguments::from_function_callback_info(
                 info,
             );
             let result = {
                 let arg0 = args.get(0usize as i32);
-                let Some(arg0) = deno_core::_ops::try_unwrap_cppgc_object::<
+                let handle_ = deno_core::_ops::try_unwrap_cppgc_object::<
                     Wrap,
-                >(&mut scope, arg0) else {
-                    deno_core::_ops::throw_error_one_byte_info(&info, "expected Wrap");
+                >(&mut scope, arg0);
+                let Some(arg0) = handle_.borrow() else {
+                    let msg = deno_core::v8::String::new_from_one_byte(
+                            &mut scope,
+                            "expected Wrap".as_bytes(),
+                            deno_core::v8::NewStringType::Normal,
+                        )
+                        .unwrap();
+                    let exc = deno_core::v8::Exception::type_error(&mut scope, msg);
+                    scope.throw_exception(exc);
                     return 1;
                 };
-                let arg0 = unsafe { arg0.as_ref() };
                 Self::call(arg0)
             };
             deno_core::_ops::RustToV8RetVal::to_v8_rv(result, &mut rv);
@@ -661,9 +619,7 @@ const fn op_use_cppgc_object() -> ::deno_core::_ops::OpDecl {
                 info,
             );
             let opctx: &'s _ = unsafe {
-                &*(deno_core::v8::Local::<
-                    deno_core::v8::External,
-                >::cast_unchecked(args.data())
+                &*(deno_core::v8::Local::<deno_core::v8::External>::cast(args.data())
                     .value() as *const deno_core::_ops::OpCtx)
             };
             deno_core::_ops::dispatch_metrics_slow(
@@ -685,7 +641,7 @@ const fn op_use_cppgc_object() -> ::deno_core::_ops::OpDecl {
         }
     }
     impl op_use_cppgc_object {
-        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
         fn call(_wrap: &Wrap) {}
     }
     <op_use_cppgc_object as ::deno_core::_ops::Op>::DECL
@@ -703,12 +659,9 @@ const fn op_make_cppgc_object_option() -> ::deno_core::_ops::OpDecl {
             ::deno_core::__op_name_fast!(op_make_cppgc_object_option),
             false,
             false,
-            false,
             0usize as u8,
-            false,
             Self::v8_fn_ptr as _,
             Self::v8_fn_ptr_metrics as _,
-            ::deno_core::AccessorType::None,
             None,
             None,
             ::deno_core::OpMetadata {
@@ -718,8 +671,9 @@ const fn op_make_cppgc_object_option() -> ::deno_core::_ops::OpDecl {
     }
     impl op_make_cppgc_object_option {
         pub const fn name() -> &'static str {
-            <Self as deno_core::_ops::Op>::NAME
+            stringify!(op_make_cppgc_object_option)
         }
+        #[inline(always)]
         fn slow_function_impl<'s>(
             info: &'s deno_core::v8::FunctionCallbackInfo,
         ) -> usize {
@@ -727,10 +681,7 @@ const fn op_make_cppgc_object_option() -> ::deno_core::_ops::OpDecl {
             let _reentrancy_check_guard = deno_core::_ops::reentrancy_check(
                 &<Self as deno_core::_ops::Op>::DECL,
             );
-            let scope = ::std::pin::pin!(
-                unsafe { deno_core::v8::CallbackScope::new(info) }
-            );
-            let mut scope = scope.init();
+            let mut scope = unsafe { deno_core::v8::CallbackScope::new(info) };
             let mut rv = deno_core::v8::ReturnValue::from_function_callback_info(info);
             let result = { Self::call() };
             rv.set(
@@ -759,9 +710,7 @@ const fn op_make_cppgc_object_option() -> ::deno_core::_ops::OpDecl {
                 info,
             );
             let opctx: &'s _ = unsafe {
-                &*(deno_core::v8::Local::<
-                    deno_core::v8::External,
-                >::cast_unchecked(args.data())
+                &*(deno_core::v8::Local::<deno_core::v8::External>::cast(args.data())
                     .value() as *const deno_core::_ops::OpCtx)
             };
             deno_core::_ops::dispatch_metrics_slow(
@@ -783,7 +732,7 @@ const fn op_make_cppgc_object_option() -> ::deno_core::_ops::OpDecl {
         }
     }
     impl op_make_cppgc_object_option {
-        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
         fn call() -> Option<Wrap> {
             Some(Wrap)
         }
@@ -803,42 +752,25 @@ const fn op_use_cppgc_object_option() -> ::deno_core::_ops::OpDecl {
             ::deno_core::__op_name_fast!(op_use_cppgc_object_option),
             false,
             false,
-            false,
             1usize as u8,
-            false,
             Self::v8_fn_ptr as _,
             Self::v8_fn_ptr_metrics as _,
-            ::deno_core::AccessorType::None,
             Some({
-                use deno_core::v8::fast_api::Type as CType;
-                use deno_core::v8;
-                deno_core::v8::fast_api::CFunction::new(
-                    Self::v8_fn_ptr_fast as _,
-                    &deno_core::v8::fast_api::CFunctionInfo::new(
-                        CType::Void.as_info(),
-                        &[
-                            CType::V8Value.as_info(),
-                            CType::V8Value.as_info(),
-                            CType::CallbackOptions.as_info(),
-                        ],
-                        deno_core::v8::fast_api::Int64Representation::BigInt,
-                    ),
+                use deno_core::v8::fast_api::Type;
+                use deno_core::v8::fast_api::CType;
+                deno_core::v8::fast_api::FastFunction::new_with_bigint(
+                    &[Type::V8Value, Type::V8Value, Type::CallbackOptions],
+                    CType::Void,
+                    Self::v8_fn_ptr_fast as *const ::std::ffi::c_void,
                 )
             }),
             Some({
-                use deno_core::v8::fast_api::Type as CType;
-                use deno_core::v8;
-                deno_core::v8::fast_api::CFunction::new(
-                    Self::v8_fn_ptr_fast_metrics as _,
-                    &deno_core::v8::fast_api::CFunctionInfo::new(
-                        CType::Void.as_info(),
-                        &[
-                            CType::V8Value.as_info(),
-                            CType::V8Value.as_info(),
-                            CType::CallbackOptions.as_info(),
-                        ],
-                        deno_core::v8::fast_api::Int64Representation::BigInt,
-                    ),
+                use deno_core::v8::fast_api::Type;
+                use deno_core::v8::fast_api::CType;
+                deno_core::v8::fast_api::FastFunction::new_with_bigint(
+                    &[Type::V8Value, Type::V8Value, Type::CallbackOptions],
+                    CType::Void,
+                    Self::v8_fn_ptr_fast_metrics as *const ::std::ffi::c_void,
                 )
             }),
             ::deno_core::OpMetadata {
@@ -848,7 +780,7 @@ const fn op_use_cppgc_object_option() -> ::deno_core::_ops::OpDecl {
     }
     impl op_use_cppgc_object_option {
         pub const fn name() -> &'static str {
-            <Self as deno_core::_ops::Op>::NAME
+            stringify!(op_use_cppgc_object_option)
         }
         #[allow(clippy::too_many_arguments)]
         extern "C" fn v8_fn_ptr_fast_metrics<'s>(
@@ -864,7 +796,7 @@ const fn op_use_cppgc_object_option() -> ::deno_core::_ops::OpDecl {
             let opctx: &'s _ = unsafe {
                 &*(deno_core::v8::Local::<
                     deno_core::v8::External,
-                >::cast_unchecked(unsafe { fast_api_callback_options.data })
+                >::cast(unsafe { fast_api_callback_options.data.data })
                     .value() as *const deno_core::_ops::OpCtx)
             };
             deno_core::_ops::dispatch_metrics_fast(
@@ -893,29 +825,26 @@ const fn op_use_cppgc_object_option() -> ::deno_core::_ops::OpDecl {
             let fast_api_callback_options: &'s mut _ = unsafe {
                 &mut *fast_api_callback_options
             };
-            let mut scope = unsafe { fast_api_callback_options.isolate_unchecked_mut() };
+            let mut scope = unsafe {
+                if !this.is_object() {
+                    fast_api_callback_options.fallback = true;
+                    return unsafe { std::mem::zeroed() };
+                }
+                deno_core::v8::CallbackScope::new(this)
+            };
             let result = {
-                let Some(arg0) = deno_core::_ops::try_unwrap_cppgc_object::<
+                let handle_ = deno_core::_ops::try_unwrap_cppgc_object::<
                     Wrap,
-                >(&mut scope, arg0) else {
-                    {
-                        let scope = ::std::pin::pin!(
-                            unsafe { deno_core::v8::CallbackScope::new(& *
-                            fast_api_callback_options) }
-                        );
-                        let mut scope = scope.init();
-                        deno_core::_ops::throw_error_one_byte(
-                            &mut scope,
-                            "expected Path { leading_colon: None, segments: [PathSegment { ident: Ident(Wrap), arguments: PathArguments::None }] }",
-                        );
-                        return unsafe { std::mem::zeroed() };
-                    }
+                >(&mut scope, arg0);
+                let Some(arg0) = handle_.borrow() else {
+                    fast_api_callback_options.fallback = true;
+                    return unsafe { std::mem::zeroed() };
                 };
-                let arg0 = unsafe { arg0.as_ref() };
                 Self::call(arg0)
             };
             result as _
         }
+        #[inline(always)]
         fn slow_function_impl<'s>(
             info: &'s deno_core::v8::FunctionCallbackInfo,
         ) -> usize {
@@ -923,23 +852,27 @@ const fn op_use_cppgc_object_option() -> ::deno_core::_ops::OpDecl {
             let _reentrancy_check_guard = deno_core::_ops::reentrancy_check(
                 &<Self as deno_core::_ops::Op>::DECL,
             );
-            let scope = ::std::pin::pin!(
-                unsafe { deno_core::v8::CallbackScope::new(info) }
-            );
-            let mut scope = scope.init();
+            let mut scope = unsafe { deno_core::v8::CallbackScope::new(info) };
             let mut rv = deno_core::v8::ReturnValue::from_function_callback_info(info);
             let args = deno_core::v8::FunctionCallbackArguments::from_function_callback_info(
                 info,
             );
             let result = {
                 let arg0 = args.get(0usize as i32);
-                let Some(arg0) = deno_core::_ops::try_unwrap_cppgc_object::<
+                let handle_ = deno_core::_ops::try_unwrap_cppgc_object::<
                     Wrap,
-                >(&mut scope, arg0) else {
-                    deno_core::_ops::throw_error_one_byte_info(&info, "expected Wrap");
+                >(&mut scope, arg0);
+                let Some(arg0) = handle_.borrow() else {
+                    let msg = deno_core::v8::String::new_from_one_byte(
+                            &mut scope,
+                            "expected Wrap".as_bytes(),
+                            deno_core::v8::NewStringType::Normal,
+                        )
+                        .unwrap();
+                    let exc = deno_core::v8::Exception::type_error(&mut scope, msg);
+                    scope.throw_exception(exc);
                     return 1;
                 };
-                let arg0 = unsafe { arg0.as_ref() };
                 Self::call(arg0)
             };
             deno_core::_ops::RustToV8RetVal::to_v8_rv(result, &mut rv);
@@ -957,9 +890,7 @@ const fn op_use_cppgc_object_option() -> ::deno_core::_ops::OpDecl {
                 info,
             );
             let opctx: &'s _ = unsafe {
-                &*(deno_core::v8::Local::<
-                    deno_core::v8::External,
-                >::cast_unchecked(args.data())
+                &*(deno_core::v8::Local::<deno_core::v8::External>::cast(args.data())
                     .value() as *const deno_core::_ops::OpCtx)
             };
             deno_core::_ops::dispatch_metrics_slow(
@@ -981,7 +912,7 @@ const fn op_use_cppgc_object_option() -> ::deno_core::_ops::OpDecl {
         }
     }
     impl op_use_cppgc_object_option {
-        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
         fn call(_wrap: &Wrap) {}
     }
     <op_use_cppgc_object_option as ::deno_core::_ops::Op>::DECL

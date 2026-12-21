@@ -1,6 +1,4 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
-#[macro_export]
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 macro_rules! v8_static_strings {
   ($($ident:ident = $str:literal),* $(,)?) => {
     $(
@@ -9,41 +7,24 @@ macro_rules! v8_static_strings {
   };
 }
 
-pub use v8_static_strings;
-
 v8_static_strings!(
-  BUILD_CUSTOM_ERROR = "buildCustomError",
-  CALL_CONSOLE = "callConsole",
-  CALL_SITE_EVALS = "deno_core::call_site_evals",
-  CAUSE = "cause",
-  CODE = "code",
-  CONSOLE = "console",
-  CONSTRUCTOR = "constructor",
-  CORE = "core",
   DENO = "Deno",
-  DEFAULT = "default",
-  DIRNAME = "dirname",
-  ERR_MODULE_NOT_FOUND = "ERR_MODULE_NOT_FOUND",
-  ERRORS = "errors",
-  RESOLVE_OPS = "__resolveOps",
-  DRAIN_NEXT_TICK_AND_MACROTASKS = "__drainNextTickAndMacrotasks",
-  HANDLE_REJECTIONS = "__handleRejections",
-  SET_TIMER_DEPTH = "__setTimerDepth",
-  REPORT_EXCEPTION = "__reportException",
-  RUN_IMMEDIATE_CALLBACKS = "runImmediateCallbacks",
-  FILENAME = "filename",
-  INSTANCE = "Instance",
-  MAIN = "main",
-  MESSAGE = "message",
-  NAME = "name",
+  CORE = "core",
   OPS = "ops",
-  RESOLVE = "resolve",
-  SET_UP_ASYNC_STUB = "setUpAsyncStub",
-  STACK = "stack",
-  TYPE = "type",
   URL = "url",
-  WASM_INSTANCE = "WasmInstance",
+  MAIN = "main",
+  RESOLVE = "resolve",
+  MESSAGE = "message",
+  CODE = "code",
+  ERR_MODULE_NOT_FOUND = "ERR_MODULE_NOT_FOUND",
+  EVENT_LOOP_TICK = "eventLoopTick",
+  BUILD_CUSTOM_ERROR = "buildCustomError",
+  CONSOLE = "console",
+  CALL_CONSOLE = "callConsole",
+  FILENAME = "filename",
+  DIRNAME = "dirname",
+  SET_UP_ASYNC_STUB = "setUpAsyncStub",
   WEBASSEMBLY = "WebAssembly",
-  ESMODULE = "__esModule",
-  HOST_OBJECT = "Deno.core.hostObject",
+  INSTANTIATE = "instantiate",
+  WASM_INSTANTIATE = "wasmInstantiate",
 );

@@ -1,5 +1,4 @@
-// Copyright 2018-2025 the Deno authors. MIT license.
-
+// Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 #![deny(warnings)]
 deno_ops_compile_test_runner::prelude!();
 
@@ -18,10 +17,20 @@ fn op_buffers(#[buffer] _a: &[u8], #[buffer(copy)] _b: Vec<u8>) {}
 struct Something {}
 
 #[op2(fast)]
+fn op_state_rc(
+  #[state] _arg: &Something,
+  #[state] _arg_opt: Option<&Something>,
+) {
+}
+
+#[op2(fast)]
 fn op_v8_1(_s: v8::Local<v8::String>) {}
 
 #[op2(fast)]
 fn op_v8_2(_s: &v8::String) {}
+
+#[op2]
+fn op_v8_3(#[global] _s: v8::Global<v8::String>) {}
 
 pub type Int16 = i16;
 pub type Int32 = i32;
@@ -49,6 +58,3 @@ fn op_smi_signed_return(
 ) -> Int32 {
   a as Int32 + b as Int32 + c as Int32 + d as Int32
 }
-
-#[op2(fast, stack_trace)]
-fn op_stack_trace(#[string] _: String) {}
